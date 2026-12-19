@@ -3,7 +3,7 @@
  * 负责窗口管理、IPC 通信、调用 yt-dlp
  */
 
-const { app, BrowserWindow, ipcMain, dialog, shell, session, net } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session, net, clipboard } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -11,6 +11,8 @@ const nodeNet = require('net');
 const crypto = require('crypto');
 const { spawn, execFile, spawnSync } = require('child_process');
 const packageJson = require('./package.json');
+const { convertVideo } = require('./lib/video_transcode');
+const { buildDownloadArgs, YTDLP_OUTPUT_MARKER } = require('./lib/ytdlp_args');
 const {
     USER_AGENT: ART_LIST_USER_AGENT,
     ARTLIST_GRAPHQL_ENDPOINTS,
@@ -22,6 +24,58 @@ const {
     guessArtlistExtension,
     isSafeArtlistAudioUrl
 } = require('./lib/artlist');
+const {
+    USER_AGENT: XHS_USER_AGENT,
+    XHS_REFERER,
+    XHS_ORIGIN,
+    extractUrlFromInput,
+    isXiaohongshuUrl,
+    isSafeXiaohongshuMediaUrl,
+    extractNoteIdFromUrl,
+    buildExploreFallbackUrl,
+    buildCookieHeaderFromNetscapeFile,
+    guessXiaohongshuExtension,
+    parseXiaohongshuNote
+} = require('./lib/xiaohongshu');
+const {
+    resolveSourceId,
+    normalizeSyncedCookies: normalizeAggregatedCookies,
+    createEmptyStore,
+    upsertPairedSource,
+    upsertSyncedSource,
+    aggregateStoreCookies
+} = require('./lib/cookie_aggregator');
+const {
+    parseChromiumProxyString,
+    buildAria2DownloaderArgs,
+    parseAria2ProgressLine
+} = require('./lib/aria2_helper');
+const {
+    findCachedThumbnail,
+    saveThumbnailBuffer,
+    readCachedThumbnailDataUrl,
+    pruneUnusedThumbnails
+} = require('./lib/thumbnail_cache');
+const {
+    createOutputListFilePath,
+    readOutputPathsFromFile,
+    cleanupOutputListFile,
+    computeOutputFilesTotalBytes
+} = require('./lib/ytdlp_output');
+const {
+    USER_AGENT: BEHANCE_USER_AGENT,
+    BEHANCE_REFERER,
+    isBehanceUrl,
+    isBehanceChallengeResponse,
+    extractBehanceStoreState,
+    extractCcvVideoSources,
+    buildAdobeRenditionFormats,
+    extractBehanceProjectMedia
+} = require('./lib/behance');
+const {
+    normalizeClipboardKey,
+    detectSupportedClipboardMedia
+} = require('./lib/clipboard_helper');
 
 // 应用目录
 const APP_DIR = app.isPackaged
@@ -35,21 +89,25 @@ const RESOURCES_DIR = app.isPackaged
 const DATA_DIR = app.getPath('userData');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
+const THUMBNAILS_DIR = path.join(DATA_DIR, 'thumbnails');
+fs.mkdirSync(THUMBNAILS_DIR, { recursive: true });
+
 // 配置文件路径
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const TASKS_FILE = path.join(DATA_DIR, 'tasks.json');
 const BUNDLED_YTDLP_EXE = path.join(RESOURCES_DIR, 'yt-dlp.exe');
 const DATA_YTDLP_EXE = path.join(DATA_DIR, 'yt-dlp.exe');
+const BUNDLED_ARIA2_EXE = path.join(RESOURCES_DIR, 'aria2c.exe');
 const BUNDLED_NODE_DIR = app.isPackaged
     ? path.join(process.resourcesPath, 'node-runtime')
     : path.join(APP_DIR, 'node-runtime');
 const BUNDLED_NODE_EXE = path.join(BUNDLED_NODE_DIR, 'node.exe');
 const PLUGIN_COOKIE_FILE = path.join(DATA_DIR, 'browser_extension_cookies.txt');
+const COOKIE_SOURCES_FILE = path.join(DATA_DIR, 'browser_extension_cookie_sources.json');
 const COOKIE_SYNC_FALLBACK_DIR = path.join(require('os').homedir(), 'Downloads', 'YT下载器 Cookie Sync');
 const COOKIE_SYNC_FALLBACK_FILE = path.join(COOKIE_SYNC_FALLBACK_DIR, 'browser_extension_cookies.txt');
 const COOKIE_SYNC_PORT = 38491;
 const COOKIE_SYNC_PORT_CANDIDATES = [38491, 38492, 38493, 38494, 38495];
-const YTDLP_OUTPUT_MARKER = '__YTDLP_FILE__:';
 const MAX_PROXY_IMAGE_BYTES = 10 * 1024 * 1024;
 const PROXY_IMAGE_TIMEOUT_MS = 15000;
 const GITHUB_REPO = 'Danborad/YTdown';
@@ -68,7 +126,8 @@ const COOKIE_SYNC_SITES = [
     { name: 'TikTok', domains: ['tiktok.com'] },
     { name: 'X', domains: ['twitter.com', 'x.com'] },
     { name: 'Instagram', domains: ['instagram.com'] },
-    { name: 'Behance', domains: ['behance.net', 'adobe.com'] }
+    { name: 'Behance', domains: ['behance.net', 'adobe.com'] },
+    { name: '小红书', domains: ['xiaohongshu.com'] }
 ];
 
 function generatePairToken() {
@@ -118,6 +177,10 @@ function getChildProcessEnv() {
     const currentPath = env[pathKey] || '';
     const extraDirs = [];
 
+    if (fs.existsSync(BUNDLED_ARIA2_EXE) || fs.existsSync(path.join(RESOURCES_DIR, 'ffmpeg.exe'))) {
+        extraDirs.push(RESOURCES_DIR);
+    }
+
     if (fs.existsSync(BUNDLED_NODE_EXE)) {
         extraDirs.push(BUNDLED_NODE_DIR);
     }
@@ -139,9 +202,32 @@ ensureExtensionFiles();
 console.log('YTDLP_EXE:', getYtdlpExePath());
 console.log('yt-dlp.exe 存在:', fs.existsSync(getYtdlpExePath()));
 
+function loadCookieSourcesStore() {
+    try {
+        if (fs.existsSync(COOKIE_SOURCES_FILE)) {
+            const parsed = JSON.parse(fs.readFileSync(COOKIE_SOURCES_FILE, 'utf-8'));
+            if (parsed && typeof parsed === 'object' && parsed.sources && typeof parsed.sources === 'object') {
+                return parsed;
+            }
+        }
+    } catch (error) {
+        log('WARN', `[Cookie Sync] 读取多浏览器缓存失败: ${error.message}`);
+    }
+    return createEmptyStore();
+}
+
+function saveCookieSourcesStore(store) {
+    try {
+        fs.writeFileSync(COOKIE_SOURCES_FILE, JSON.stringify(store, null, 2), 'utf-8');
+    } catch (error) {
+        log('ERROR', `[Cookie Sync] 保存多浏览器缓存失败: ${error.message}`);
+    }
+}
+
 // 全局状态
 let mainWindow = null;
 let config = loadConfig();
+let cookieSourcesStore = loadCookieSourcesStore();
 let activeTasks = {};
 let completedTasks = loadTasks();
 let systemLogs = [];
@@ -154,16 +240,23 @@ let jsRuntimeChecked = false;
 saveConfig(config);
 
 function getCookieSyncStatus() {
+    const summary = aggregateStoreCookies(cookieSourcesStore);
+    const browsers = summary.browsers;
+    const browserDisplay = summary.browserSummary || config.cookie_sync_browser || '';
+    const totalCount = summary.totalCookieCount > 0 ? summary.totalCookieCount : (config.cookie_sync_last_count || 0);
+
     return {
         running: Boolean(cookieSyncServer),
         port: cookieSyncServerPort || config.cookie_sync_port || COOKIE_SYNC_PORT,
         portCandidates: COOKIE_SYNC_PORT_CANDIDATES,
         token: config.cookie_sync_token,
-        browser: config.cookie_sync_browser || '',
-        paired: Boolean(config.cookie_sync_paired_at),
+        browser: browserDisplay,
+        browsers,
+        browserCount: browsers.length,
+        paired: Boolean(config.cookie_sync_paired_at) || browsers.length > 0,
         pairedAt: config.cookie_sync_paired_at || '',
         lastSyncAt: config.cookie_sync_last_sync || '',
-        lastCookieCount: config.cookie_sync_last_count || 0,
+        lastCookieCount: totalCount,
         extensionDir: EXTENSION_DIR,
         sourceActive: config.cookie_source === 'plugin-sync',
         cookiesFile: PLUGIN_COOKIE_FILE,
@@ -261,25 +354,41 @@ function applyPluginCookieSource(cookiePath, syncMode) {
     }
 }
 
-function saveSyncedCookies(cookies, syncMode = 'local-api') {
-    const normalizedCookies = normalizeSyncedCookies(cookies);
+function saveSyncedCookies(cookies, syncMode = 'local-api', sourceMeta = {}) {
+    const syncedAt = new Date().toISOString();
+    const sourceId = resolveSourceId(sourceMeta);
+    const browserName = sourceMeta.browserName || config.cookie_sync_browser || '浏览器插件';
+
+    cookieSourcesStore = upsertSyncedSource(cookieSourcesStore, {
+        sourceId,
+        browserName,
+        cookies,
+        syncedAt
+    });
+    saveCookieSourcesStore(cookieSourcesStore);
+
+    const summary = aggregateStoreCookies(cookieSourcesStore);
     const outputPath = syncMode === 'folder-fallback' ? COOKIE_SYNC_FALLBACK_FILE : PLUGIN_COOKIE_FILE;
 
     if (syncMode === 'folder-fallback') {
         ensureFallbackCookieDir();
     }
 
-    fs.writeFileSync(outputPath, buildNetscapeCookieFile(normalizedCookies), 'utf-8');
+    fs.writeFileSync(outputPath, buildNetscapeCookieFile(summary.cookies), 'utf-8');
     applyPluginCookieSource(outputPath, syncMode);
-    config.cookie_sync_last_sync = new Date().toISOString();
-    config.cookie_sync_last_count = normalizedCookies.length;
+    config.cookie_sync_browser = summary.browserSummary || browserName;
+    config.cookie_sync_last_sync = syncedAt;
+    config.cookie_sync_last_count = summary.totalCookieCount;
     saveConfig(config);
 
-    log('INFO', `[Cookie Sync] 已同步 ${normalizedCookies.length} 个 Cookie (${config.cookie_sync_browser || '浏览器插件'}${syncMode === 'folder-fallback' ? ' / 目录兜底' : ''})`);
+    const sourceCount = summary.browserCount;
+    log('INFO', `[Cookie Sync] ${browserName} 已同步，当前共聚合 ${sourceCount} 个浏览器、${summary.totalCookieCount} 个 Cookie${syncMode === 'folder-fallback' ? '（目录兜底）' : ''}`);
     sendCookieSyncUpdate();
 
     return {
-        cookieCount: normalizedCookies.length,
+        cookieCount: summary.totalCookieCount,
+        browserCount: sourceCount,
+        browserSummary: config.cookie_sync_browser,
         outputPath,
         sourceActive: config.cookie_source === 'plugin-sync',
         mode: syncMode
@@ -429,30 +538,7 @@ function buildNetscapeCookieFile(cookies) {
 }
 
 function normalizeSyncedCookies(cookies) {
-    const seen = new Set();
-    const normalized = [];
-
-    (Array.isArray(cookies) ? cookies : []).forEach((cookie) => {
-        if (!cookie || !cookie.domain || !cookie.name) return;
-
-        const normalizedCookie = {
-            domain: String(cookie.domain),
-            hostOnly: Boolean(cookie.hostOnly),
-            path: cookie.path || '/',
-            secure: Boolean(cookie.secure),
-            session: Boolean(cookie.session),
-            expirationDate: cookie.expirationDate || 0,
-            name: String(cookie.name),
-            value: String(cookie.value || '')
-        };
-
-        const key = [normalizedCookie.domain, normalizedCookie.path, normalizedCookie.name].join('|');
-        if (seen.has(key)) return;
-        seen.add(key);
-        normalized.push(normalizedCookie);
-    });
-
-    return normalized;
+    return normalizeAggregatedCookies(cookies);
 }
 
 function readRequestBody(req) {
@@ -555,11 +641,22 @@ function createCookieSyncServer() {
             }
 
             if (urlObj.pathname === '/api/cookie-sync/pair') {
-                config.cookie_sync_browser = payload.browserName || '';
-                config.cookie_sync_paired_at = new Date().toISOString();
+                const pairedAt = new Date().toISOString();
+                const sourceId = resolveSourceId(payload);
+                const browserName = payload.browserName || '浏览器插件';
+                cookieSourcesStore = upsertPairedSource(cookieSourcesStore, {
+                    sourceId,
+                    browserName,
+                    pairedAt
+                });
+                saveCookieSourcesStore(cookieSourcesStore);
+
+                const summary = aggregateStoreCookies(cookieSourcesStore);
+                config.cookie_sync_browser = summary.browserSummary || browserName;
+                config.cookie_sync_paired_at = config.cookie_sync_paired_at || pairedAt;
                 config.cookie_sync_last_mode = 'local-api';
                 saveConfig(config);
-                log('INFO', `[Cookie Sync] 浏览器插件已配对: ${config.cookie_sync_browser || '未知浏览器'}`);
+                log('INFO', `[Cookie Sync] 浏览器插件已配对: ${browserName} (当前已连接 ${summary.browserCount} 个浏览器)`);
                 sendCookieSyncUpdate();
                 writeJson(req, res, 200, {
                     success: true,
@@ -567,18 +664,23 @@ function createCookieSyncServer() {
                     sites: COOKIE_SYNC_SITES,
                     filePath: PLUGIN_COOKIE_FILE,
                     port: cookieSyncServerPort,
+                    browserCount: summary.browserCount,
                     sourceActive: config.cookie_source === 'plugin-sync'
                 });
                 return;
             }
 
             if (urlObj.pathname === '/api/cookie-sync/sync') {
-                config.cookie_sync_browser = payload.browserName || config.cookie_sync_browser || '';
-                const result = saveSyncedCookies(payload.cookies, 'local-api');
+                const result = saveSyncedCookies(payload.cookies, 'local-api', {
+                    clientId: payload.clientId,
+                    browserName: payload.browserName
+                });
                 writeJson(req, res, 200, {
                     success: true,
                     message: '同步成功',
                     cookieCount: result.cookieCount,
+                    browserCount: result.browserCount,
+                    browserSummary: result.browserSummary,
                     outputPath: result.outputPath,
                     port: cookieSyncServerPort,
                     mode: result.mode,
@@ -664,7 +766,13 @@ function loadConfig() {
         cookie_sync_last_sync: '',
         cookie_sync_last_count: 0,
         cookie_sync_paired_at: '',
-        cookie_sync_last_mode: ''
+        cookie_sync_last_mode: '',
+        transcode_mode: 'auto',
+        multi_thread_download: true,
+        download_threads: 16,
+        use_default_download_dir: true,
+        last_selected_download_dir: '',
+        clipboard_monitor: true
     };
 
     try {
@@ -690,8 +798,10 @@ function loadConfig() {
 function saveConfig(cfg) {
     try {
         fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf-8');
+        return true;
     } catch (e) {
         log('ERROR', '保存配置失败: ' + e.message);
+        return false;
     }
 }
 
@@ -791,6 +901,53 @@ function deleteTrackedOutputFiles(task) {
     return result;
 }
 
+// ==================== 剪贴板自动监控 ====================
+let lastClipboardRaw = '';
+const dismissedClipboardKeys = new Set();
+let clipboardPollTimer = null;
+
+function rememberClipboardKeyAsHandled(rawUrl) {
+    const key = normalizeClipboardKey(rawUrl);
+    if (!key) return;
+    dismissedClipboardKeys.add(key);
+    try {
+        const current = clipboard.readText() || '';
+        const currentDetected = detectSupportedClipboardMedia(current);
+        if (currentDetected && currentDetected.normalizedKey === key) {
+            lastClipboardRaw = current;
+        }
+    } catch {
+        // 忽略读取剪贴板异常
+    }
+}
+
+function checkClipboardForDownload() {
+    if (config.clipboard_monitor === false) return;
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+
+    let rawText = '';
+    try {
+        rawText = clipboard.readText() || '';
+    } catch {
+        return;
+    }
+
+    if (!rawText || rawText === lastClipboardRaw) return;
+    lastClipboardRaw = rawText;
+
+    const detected = detectSupportedClipboardMedia(rawText);
+    if (!detected) return;
+    if (dismissedClipboardKeys.has(detected.normalizedKey)) return;
+
+    const alreadyActive = Object.values(activeTasks).some((task) => {
+        if (!['parsing', 'waiting', 'downloading', 'processing'].includes(task.status)) return false;
+        return normalizeClipboardKey(task.url) === detected.normalizedKey;
+    });
+    if (alreadyActive) return;
+
+    mainWindow.webContents.send('clipboard-link-detected', detected);
+}
+
 // ==================== 窗口创建 ====================
 function createWindow() {
     mainWindow = new BrowserWindow({
@@ -798,6 +955,7 @@ function createWindow() {
         height: 900,
         minWidth: 1000,
         minHeight: 700,
+        show: false,
         title: 'YT下载器',
         backgroundColor: '#F5F7FA',
         autoHideMenuBar: true, // 隐藏菜单栏
@@ -809,7 +967,38 @@ function createWindow() {
         }
     });
 
+    let windowShown = false;
+    const showWindow = () => {
+        if (windowShown || !mainWindow || mainWindow.isDestroyed()) return;
+        windowShown = true;
+        mainWindow.show();
+    };
+    mainWindow.once('ready-to-show', showWindow);
+    setTimeout(showWindow, 1500);
+
     mainWindow.loadFile(path.join(__dirname, 'src', 'index.html'));
+
+    // 记录启动时已有剪贴板内容作为基线，避免启动立刻对旧内容弹窗
+    try {
+        lastClipboardRaw = clipboard.readText() || '';
+    } catch {
+        lastClipboardRaw = '';
+    }
+
+    mainWindow.on('focus', checkClipboardForDownload);
+    mainWindow.on('show', checkClipboardForDownload);
+    if (clipboardPollTimer) clearInterval(clipboardPollTimer);
+    clipboardPollTimer = setInterval(() => {
+        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()) {
+            checkClipboardForDownload();
+        }
+    }, 1000);
+    mainWindow.on('closed', () => {
+        if (clipboardPollTimer) {
+            clearInterval(clipboardPollTimer);
+            clipboardPollTimer = null;
+        }
+    });
 
     // 开发模式下打开 DevTools
     if (!app.isPackaged) {
@@ -817,40 +1006,62 @@ function createWindow() {
     }
 }
 
-// 统一的启动逻辑
-app.whenReady().then(() => {
-    log('INFO', '应用启动');
-    log('INFO', `APP_DIR: ${APP_DIR}`);
-    log('INFO', `DATA_DIR: ${DATA_DIR}`);
-    log('INFO', `YTDLP_EXE: ${getYtdlpExePath()}`);
-    syncCookieFilePreference();
-
-    // 检查版本
-    checkYtdlpVersion();
-    checkFFmpeg();
-    checkNode();
-    startCookieSyncServer();
-
-    // 创建窗口
-    createWindow();
-
-    // 修复 B站缩略图 referer 问题 - 拦截所有请求
-    session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
-        const url = details.url.toLowerCase();
-        // 检查是否是 B站相关域名
-        if (url.includes('hdslb.com') || url.includes('bilibili.com') || url.includes('bilivideo.com') || url.includes('biliimg.com')) {
-            details.requestHeaders['Referer'] = 'https://www.bilibili.com/';
-            details.requestHeaders['Origin'] = 'https://www.bilibili.com';
-        }
-        callback({ requestHeaders: details.requestHeaders });
-    });
-
-    app.on('activate', () => {
-        if (BrowserWindow.getAllWindows().length === 0) {
-            createWindow();
+const gotTheLock = app.requestSingleInstanceLock();
+if (!gotTheLock) {
+    app.quit();
+} else {
+    app.on('second-instance', () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+            if (mainWindow.isMinimized()) mainWindow.restore();
+            if (!mainWindow.isVisible()) mainWindow.show();
+            mainWindow.focus();
         }
     });
-});
+
+    // 统一的启动逻辑
+    app.whenReady().then(() => {
+        log('INFO', '应用启动');
+        log('INFO', `APP_DIR: ${APP_DIR}`);
+        log('INFO', `DATA_DIR: ${DATA_DIR}`);
+        log('INFO', `YTDLP_EXE: ${getYtdlpExePath()}`);
+        syncCookieFilePreference();
+
+        // 检查版本
+        checkYtdlpVersion();
+        checkFFmpeg();
+        checkAria2();
+        checkNode();
+        startCookieSyncServer();
+
+        // 创建窗口
+        createWindow();
+
+        setTimeout(() => {
+            warmUpCompletedThumbnails().catch((error) => {
+                log('WARN', `[Thumbnail] 后台缓存历史缩略图失败: ${error.message}`);
+            });
+        }, 1500);
+
+        // 修复 B站与小红书缩略图 referer 问题 - 拦截所有请求
+        session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
+            const url = details.url.toLowerCase();
+            if (url.includes('hdslb.com') || url.includes('bilibili.com') || url.includes('bilivideo.com') || url.includes('biliimg.com')) {
+                details.requestHeaders['Referer'] = 'https://www.bilibili.com/';
+                details.requestHeaders['Origin'] = 'https://www.bilibili.com';
+            } else if (url.includes('xhscdn.com') || url.includes('xiaohongshu.com')) {
+                details.requestHeaders['Referer'] = XHS_REFERER;
+                details.requestHeaders['Origin'] = XHS_ORIGIN;
+            }
+            callback({ requestHeaders: details.requestHeaders });
+        });
+
+        app.on('activate', () => {
+            if (BrowserWindow.getAllWindows().length === 0) {
+                createWindow();
+            }
+        });
+    });
+}
 
 app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') {
@@ -904,6 +1115,22 @@ function checkFFmpeg() {
         } else {
             const match = stdout.match(/ffmpeg version (\S+)/);
             log('INFO', `FFmpeg 检测正常: ${match ? match[1] : '未知版本'}`);
+        }
+    });
+}
+
+function checkAria2() {
+    if (!fs.existsSync(BUNDLED_ARIA2_EXE)) {
+        log('WARN', '未检测到内置 aria2c.exe，将使用单线程模式下载');
+        return;
+    }
+
+    execFile(BUNDLED_ARIA2_EXE, ['--version'], { windowsHide: true }, (error, stdout) => {
+        if (error) {
+            log('WARN', `aria2c 检测失败: ${error.message}`);
+        } else {
+            const match = stdout.match(/aria2 version (\S+)/i);
+            log('INFO', `aria2c 多线程引擎就绪: ${match ? match[1] : '已安装'}`);
         }
     });
 }
@@ -999,6 +1226,61 @@ ipcMain.handle('set-output-dir', (event, dir) => {
     return { success: false, error: '无效的目录' };
 });
 
+ipcMain.handle('set-transcode-mode', (event, mode) => {
+    if (!['auto', 'cpu', 'off'].includes(mode)) return { success: false };
+    if (!saveConfig({ ...config, transcode_mode: mode })) return { success: false };
+    config.transcode_mode = mode;
+    return { success: true };
+});
+
+// 设置多线程下载开关与线程数
+ipcMain.handle('set-multi-thread-download', (event, enabled, threads) => {
+    const isEnabled = Boolean(enabled);
+    const parsedThreads = Number.parseInt(threads, 10);
+    config.multi_thread_download = isEnabled;
+    if ([8, 16].includes(parsedThreads)) {
+        config.download_threads = parsedThreads;
+    }
+    saveConfig(config);
+    log('INFO', isEnabled
+        ? `[Download] 已开启 aria2c 多线程加速（${config.download_threads || 16} 线程）`
+        : '[Download] 已关闭多线程加速，回退原生下载');
+    return { success: true, config };
+});
+
+// 设置是否使用默认下载目录
+ipcMain.handle('set-use-default-download-dir', (event, enabled) => {
+    config.use_default_download_dir = Boolean(enabled);
+    saveConfig(config);
+    log('INFO', config.use_default_download_dir
+        ? `[Download] 已启用默认下载目录: ${config.output_dir}`
+        : '[Download] 已关闭默认下载目录，每次下载将弹窗选择保存位置');
+    return { success: true, config };
+});
+
+async function resolveDownloadOutputDir() {
+    if (config.use_default_download_dir !== false) {
+        return { success: true, outputDir: path.resolve(config.output_dir) };
+    }
+
+    const lastDir = String(config.last_selected_download_dir || '').trim();
+    const defaultPath = (lastDir && fs.existsSync(lastDir)) ? lastDir : config.output_dir;
+    const result = await dialog.showOpenDialog(mainWindow, {
+        title: '选择本次下载保存位置',
+        properties: ['openDirectory'],
+        defaultPath
+    });
+    if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
+        return { success: false, cancelled: true };
+    }
+
+    const chosenDir = path.resolve(result.filePaths[0]);
+    config.last_selected_download_dir = chosenDir;
+    saveConfig(config);
+    log('INFO', `[Download] 本次下载目录: ${chosenDir}`);
+    return { success: true, outputDir: chosenDir };
+}
+
 // 选择目录
 ipcMain.handle('choose-directory', async () => {
     const result = await dialog.showOpenDialog(mainWindow, {
@@ -1022,7 +1304,16 @@ ipcMain.handle('open-folder', () => {
 
 ipcMain.handle('open-output-file-folder', async (event, taskId, filePath) => {
     const task = activeTasks[taskId] || completedTasks.find((item) => item.task_id === taskId);
-    const resolvedFilePath = path.resolve(String(filePath || ''));
+    const trimmedFilePath = String(filePath || '').trim();
+    if (!trimmedFilePath && task && task.output_dir) {
+        const dirPath = path.resolve(String(task.output_dir));
+        if (!fs.existsSync(dirPath)) {
+            return { success: false, message: '保存目录不存在' };
+        }
+        const message = await shell.openPath(dirPath);
+        return message ? { success: false, message } : { success: true };
+    }
+    const resolvedFilePath = path.resolve(trimmedFilePath);
     const record = getTrackedOutputRecords(task).find((item) => {
         return path.resolve(item.filePath).toLowerCase() === resolvedFilePath.toLowerCase()
             && isPathInside(item.outputDir, resolvedFilePath);
@@ -1054,6 +1345,15 @@ ipcMain.handle('open-extension-folder', async () => {
 });
 
 ipcMain.handle('reset-cookie-sync-token', () => {
+    cookieSourcesStore = createEmptyStore();
+    saveCookieSourcesStore(cookieSourcesStore);
+    if (fs.existsSync(PLUGIN_COOKIE_FILE)) {
+        try {
+            fs.rmSync(PLUGIN_COOKIE_FILE, { force: true });
+        } catch (error) {
+            log('WARN', `[Cookie Sync] 清理聚合 Cookie 文件失败: ${error.message}`);
+        }
+    }
     config.cookie_sync_token = generatePairToken();
     config.cookie_sync_paired_at = '';
     config.cookie_sync_browser = '';
@@ -1061,7 +1361,7 @@ ipcMain.handle('reset-cookie-sync-token', () => {
     config.cookie_sync_last_count = 0;
     config.cookie_sync_last_mode = '';
     saveConfig(config);
-    log('INFO', '[Cookie Sync] 已重新生成配对码');
+    log('INFO', '[Cookie Sync] 已重新生成配对码并清空多浏览器同步缓存');
     sendCookieSyncUpdate();
     return getCookieSyncStatus();
 });
@@ -1075,7 +1375,7 @@ ipcMain.handle('activate-plugin-cookie-source', () => {
 // 获取任务列表
 // 获取任务列表
 ipcMain.handle('get-tasks', () => Object.values(activeTasks).map(createTaskSnapshot));
-ipcMain.handle('get-completed-tasks', () => completedTasks);
+ipcMain.handle('get-completed-tasks', () => completedTasks.map(enrichTaskWithThumbnailCache));
 
 // 清空已完成任务（支持同时删除文件）
 ipcMain.handle('clear-completed-tasks', (event, deleteFiles = false) => {
@@ -1092,6 +1392,7 @@ ipcMain.handle('clear-completed-tasks', (event, deleteFiles = false) => {
 
     completedTasks = [];
     saveTasks([]);
+    pruneThumbnailCacheForAllTasks();
     return { success: true, ...deleteResult };
 });
 
@@ -1106,6 +1407,7 @@ ipcMain.handle('delete-completed-task', (event, taskId, deleteFiles = false) => 
 
     completedTasks = completedTasks.filter(t => t.task_id !== taskId);
     saveTasks(completedTasks);
+    pruneThumbnailCacheForAllTasks();
     return { success: true, ...deleteResult };
 });
 
@@ -1125,8 +1427,28 @@ ipcMain.handle('open-external', async (event, url) => {
 
 // 从剪贴板粘贴
 ipcMain.handle('paste-from-clipboard', () => {
-    const { clipboard } = require('electron');
     return { success: true, text: clipboard.readText() };
+});
+
+// 设置剪贴板自动监控开关
+ipcMain.handle('set-clipboard-monitor', (event, enabled) => {
+    config.clipboard_monitor = Boolean(enabled);
+    saveConfig(config);
+    if (config.clipboard_monitor) {
+        try {
+            lastClipboardRaw = clipboard.readText() || '';
+        } catch {
+            lastClipboardRaw = '';
+        }
+    }
+    log('INFO', config.clipboard_monitor ? '[Clipboard] 已开启剪贴板自动监控' : '[Clipboard] 已关闭剪贴板自动监控');
+    return { success: true, config };
+});
+
+// 忽略当前剪贴板检测到的链接
+ipcMain.handle('dismiss-clipboard-url', (event, url) => {
+    rememberClipboardKeyAsHandled(url);
+    return { success: true };
 });
 
 // 选择 Cookie 文件
@@ -1163,25 +1485,36 @@ ipcMain.handle('set-cookie-source-file', () => {
     return { success: true };
 });
 
+const TRACKING_QUERY_PARAMS = ['utm_source', 'utm_medium', 'utm_campaign', 'ref', 'tracking_source'];
+
+function normalizeDownloadInputUrl(rawUrl, requireHttpProtocol = false) {
+    const extracted = extractUrlFromInput(rawUrl);
+    const urlObj = new URL(extracted);
+    if (requireHttpProtocol && !['http:', 'https:'].includes(urlObj.protocol)) {
+        const protocolErr = new Error('仅支持 HTTP/HTTPS 视频链接');
+        protocolErr.isProtocolError = true;
+        throw protocolErr;
+    }
+    urlObj.hostname = urlObj.hostname.toLowerCase();
+    // 仅当实际包含追踪参数时才修改 searchParams，避免重编码 xsec_token 末尾 '=' 等原始参数
+    if (TRACKING_QUERY_PARAMS.some((p) => urlObj.searchParams.has(p))) {
+        TRACKING_QUERY_PARAMS.forEach((p) => urlObj.searchParams.delete(p));
+    }
+    return urlObj.toString().replace(/\/$/, '');
+}
+
 // 开始下载 (解析)
 ipcMain.handle('start-download', async (event, url) => {
     if (!url || !url.trim()) {
         return { success: false, error: '请输入有效的 URL' };
     }
 
-    // 规范化 URL（去除尾部斜杠、统一小写域名）
-    let trimmedUrl = url.trim();
+    // 支持直接粘贴分享文案，提取其中包含的 HTTP/HTTPS 链接并规范化
+    let trimmedUrl;
     try {
-        const urlObj = new URL(trimmedUrl);
-        if (!['http:', 'https:'].includes(urlObj.protocol)) {
-            return { success: false, error: '仅支持 HTTP/HTTPS 视频链接' };
-        }
-        urlObj.hostname = urlObj.hostname.toLowerCase();
-        // 移除常见的追踪参数
-        ['utm_source', 'utm_medium', 'utm_campaign', 'ref', 'tracking_source'].forEach(p => urlObj.searchParams.delete(p));
-        trimmedUrl = urlObj.toString().replace(/\/$/, ''); // 移除尾部斜杠
+        trimmedUrl = normalizeDownloadInputUrl(url, true);
     } catch (e) {
-        return { success: false, error: '请输入有效的视频链接' };
+        return { success: false, error: e.isProtocolError ? e.message : '请输入有效的视频链接' };
     }
 
     log('INFO', `[start-download] 检查 URL: ${trimmedUrl}`);
@@ -1189,13 +1522,9 @@ ipcMain.handle('start-download', async (event, url) => {
 
     // 防重复：检查是否有相同 URL 的任务正在进行中
     const existingTask = Object.values(activeTasks).find(t => {
-        // 同样规范化已有任务的 URL
-        let existingUrl = t.url;
+        let existingUrl = extractUrlFromInput(t.url);
         try {
-            const urlObj = new URL(existingUrl);
-            urlObj.hostname = urlObj.hostname.toLowerCase();
-            ['utm_source', 'utm_medium', 'utm_campaign', 'ref', 'tracking_source'].forEach(p => urlObj.searchParams.delete(p));
-            existingUrl = urlObj.toString().replace(/\/$/, '');
+            existingUrl = normalizeDownloadInputUrl(t.url, false);
         } catch (e) { }
 
         return existingUrl === trimmedUrl && ['parsing', 'waiting', 'downloading', 'processing'].includes(t.status);
@@ -1220,10 +1549,12 @@ ipcMain.handle('start-download', async (event, url) => {
         error_message: '',
         cookie_source: config.cookie_source,
         cookie_browser: config.cookie_browser || '',
+        _skipCookies: false,
         _parseRequestId: 0,
         _parseStartedAt: 0
     };
 
+    rememberClipboardKeyAsHandled(trimmedUrl);
     activeTasks[taskId] = task;
     sendTaskUpdate(task);
 
@@ -1234,7 +1565,7 @@ ipcMain.handle('start-download', async (event, url) => {
 });
 
 // 选择格式并下载
-ipcMain.handle('select-format-and-download', (event, taskId, formatId) => {
+ipcMain.handle('select-format-and-download', async (event, taskId, formatId) => {
     const task = activeTasks[taskId];
     if (!task) {
         return { success: false, error: '任务不存在' };
@@ -1242,12 +1573,35 @@ ipcMain.handle('select-format-and-download', (event, taskId, formatId) => {
     if (task.status !== 'waiting') {
         return { success: false, error: '当前任务状态不可开始下载' };
     }
+    if (task._choosingOutputDir) {
+        return { success: false, cancelled: true };
+    }
 
-    task.format_id = formatId;
-    task.status = 'downloading';
-    sendTaskUpdate(task);
+    task._choosingOutputDir = true;
+    let dirResult;
+    try {
+        dirResult = await resolveDownloadOutputDir();
+    } finally {
+        task._choosingOutputDir = false;
+    }
 
-    downloadVideo(task);
+    if (!dirResult.success) {
+        return { success: false, cancelled: Boolean(dirResult.cancelled), error: dirResult.error || '' };
+    }
+
+    const latestTask = activeTasks[taskId];
+    if (!latestTask || latestTask.status !== 'waiting') {
+        return { success: false, error: '任务状态已变更' };
+    }
+
+    latestTask._selectedOutputDir = dirResult.outputDir;
+    latestTask.output_dir = dirResult.outputDir;
+    latestTask.format_id = formatId;
+    latestTask._transcodeMode = config.transcode_mode;
+    latestTask.status = 'downloading';
+    sendTaskUpdate(latestTask);
+
+    downloadVideo(latestTask);
 
     return { success: true };
 });
@@ -1278,6 +1632,10 @@ ipcMain.handle('cancel-task', async (event, taskId) => {
         if (task._downloadStream) {
             task._downloadStream.destroy();
         }
+        if (task._behanceAuthWindow && !task._behanceAuthWindow.isDestroyed()) {
+            try { task._behanceAuthWindow.close(); } catch { }
+            task._behanceAuthWindow = null;
+        }
 
         sendTaskUpdate(task);
 
@@ -1302,6 +1660,7 @@ ipcMain.handle('cancel-task', async (event, taskId) => {
         task._process = null;
         task._request = null;
         task._downloadStream = null;
+        task._selectedOutputDir = '';
         task.progress = 0;
         task.speed = '';
         task.eta = '';
@@ -1334,7 +1693,16 @@ ipcMain.handle('retry-task', (event, taskId) => {
             task._request.abort();
             task._request = null;
         }
+        if (task._behanceAuthWindow && !task._behanceAuthWindow.isDestroyed()) {
+            try { task._behanceAuthWindow.close(); } catch { }
+            task._behanceAuthWindow = null;
+        }
         task._cancelRequested = false;
+        task._skipCookies = false;
+        task._selectedOutputDir = '';
+        task._downloadUrl = '';
+        task._referer = '';
+        task._renditionUrls = null;
         task.status = 'parsing';
         task.error_message = '';
         sendTaskUpdate(task);
@@ -1373,7 +1741,7 @@ ipcMain.handle('update-behance-format', (event, taskId, entryId, formatId) => {
 });
 
 // Behance: 开始下载选中视频
-ipcMain.handle('download-behance-videos', (event, taskId) => {
+ipcMain.handle('download-behance-videos', async (event, taskId) => {
     const task = activeTasks[taskId];
     if (!task || !task.entries) {
         return { success: false, error: '任务不存在' };
@@ -1386,22 +1754,51 @@ ipcMain.handle('download-behance-videos', (event, taskId) => {
     if (selectedEntries.length === 0) {
         return { success: false, error: '请至少选择一个视频' };
     }
+    if (task._choosingOutputDir) {
+        return { success: false, cancelled: true };
+    }
 
-    task.status = 'downloading';
-    task.currentEntryIndex = 0;
-    task.totalEntries = selectedEntries.length;
-    sendTaskUpdate(task);
+    task._choosingOutputDir = true;
+    let dirResult;
+    try {
+        dirResult = await resolveDownloadOutputDir();
+    } finally {
+        task._choosingOutputDir = false;
+    }
 
-    downloadBehanceVideos(task);
+    if (!dirResult.success) {
+        return { success: false, cancelled: Boolean(dirResult.cancelled), error: dirResult.error || '' };
+    }
+
+    const latestTask = activeTasks[taskId];
+    if (!latestTask || latestTask.status !== 'waiting') {
+        return { success: false, error: '任务状态已变更' };
+    }
+    const latestSelected = (latestTask.entries || []).filter(e => e.selected);
+    if (latestSelected.length === 0) {
+        return { success: false, error: '请至少选择一个视频' };
+    }
+
+    latestTask._selectedOutputDir = dirResult.outputDir;
+    latestTask.output_dir = dirResult.outputDir;
+    latestTask._transcodeMode = config.transcode_mode;
+    latestTask.status = 'downloading';
+    latestTask.currentEntryIndex = 0;
+    latestTask.totalEntries = latestSelected.length;
+    sendTaskUpdate(latestTask);
+
+    if (latestTask.isXiaohongshu) {
+        downloadXiaohongshuEntries(latestTask);
+    } else {
+        downloadBehanceVideos(latestTask);
+    }
     return { success: true };
 });
 
-// 图片代理下载 (绕过防盗链)
-ipcMain.handle('download-image', async (event, url) => {
-    if (!url) {
-        log('WARN', '图片代理: URL 为空');
-        return null;
-    }
+const inFlightThumbnailCaches = new Map();
+
+function fetchImageBuffer(url) {
+    if (!url) return Promise.resolve(null);
 
     return new Promise((resolve) => {
         let settled = false;
@@ -1414,7 +1811,7 @@ ipcMain.handle('download-image', async (event, url) => {
         };
 
         try {
-            let processedUrl = url;
+            let processedUrl = String(url).trim();
             if (processedUrl.startsWith('//')) {
                 processedUrl = 'https:' + processedUrl;
             } else if (processedUrl.startsWith('http://')) {
@@ -1488,8 +1885,11 @@ ipcMain.handle('download-image', async (event, url) => {
                 response.on('end', () => {
                     if (settled) return;
                     const buffer = Buffer.concat(chunks);
-                    log('INFO', `图片代理: 成功下载 ${buffer.length} 字节`);
-                    finish(`data:${contentType};base64,${buffer.toString('base64')}`);
+                    if (buffer.length === 0) {
+                        finish(null);
+                        return;
+                    }
+                    finish({ buffer, contentType });
                 });
             });
 
@@ -1504,6 +1904,127 @@ ipcMain.handle('download-image', async (event, url) => {
             finish(null);
         }
     });
+}
+
+async function ensureThumbnailCached(url) {
+    if (!url) return null;
+    const existing = findCachedThumbnail(THUMBNAILS_DIR, url);
+    if (existing) return existing;
+
+    if (inFlightThumbnailCaches.has(url)) {
+        return inFlightThumbnailCaches.get(url);
+    }
+
+    const promise = (async () => {
+        try {
+            const downloaded = await fetchImageBuffer(url);
+            if (!downloaded) return null;
+            return saveThumbnailBuffer(THUMBNAILS_DIR, url, downloaded.buffer, downloaded.contentType);
+        } catch {
+            return null;
+        } finally {
+            inFlightThumbnailCaches.delete(url);
+        }
+    })();
+
+    inFlightThumbnailCaches.set(url, promise);
+    return promise;
+}
+
+function enrichTaskWithThumbnailCache(task) {
+    if (!task || typeof task !== 'object') return task;
+    const enriched = { ...task };
+    if (enriched.thumbnail) {
+        const cached = findCachedThumbnail(THUMBNAILS_DIR, enriched.thumbnail);
+        if (cached) {
+            enriched.thumbnail_local = cached.fileUrl;
+        }
+    }
+    if (Array.isArray(enriched.entries)) {
+        enriched.entries = enriched.entries.map((entry) => {
+            if (!entry || typeof entry !== 'object') return entry;
+            const nextEntry = { ...entry };
+            if (nextEntry.thumbnail) {
+                const cached = findCachedThumbnail(THUMBNAILS_DIR, nextEntry.thumbnail);
+                if (cached) {
+                    nextEntry.thumbnail_local = cached.fileUrl;
+                }
+            }
+            return nextEntry;
+        });
+    }
+    return enriched;
+}
+
+function collectTaskThumbnailUrls(task, urls = []) {
+    if (!task) return urls;
+    if (task.thumbnail) urls.push(task.thumbnail);
+    if (Array.isArray(task.entries)) {
+        task.entries.forEach((entry) => {
+            if (entry?.thumbnail) urls.push(entry.thumbnail);
+        });
+    }
+    return urls;
+}
+
+function cacheTaskThumbnails(task) {
+    const urls = [...new Set(collectTaskThumbnailUrls(task).filter(Boolean))];
+    if (urls.length === 0) return Promise.resolve();
+    return Promise.all(urls.map((u) => ensureThumbnailCached(u))).catch(() => {});
+}
+
+async function warmUpCompletedThumbnails() {
+    const pendingUrls = [];
+    const seen = new Set();
+    completedTasks.forEach((task) => {
+        collectTaskThumbnailUrls(task).forEach((url) => {
+            if (!url || seen.has(url)) return;
+            seen.add(url);
+            if (!findCachedThumbnail(THUMBNAILS_DIR, url)) {
+                pendingUrls.push(url);
+            }
+        });
+    });
+
+    if (pendingUrls.length === 0) return;
+    let index = 0;
+    const workers = Array.from({ length: Math.min(3, pendingUrls.length) }, async () => {
+        while (index < pendingUrls.length) {
+            const current = pendingUrls[index++];
+            await ensureThumbnailCached(current);
+        }
+    });
+    await Promise.all(workers);
+}
+
+function pruneThumbnailCacheForAllTasks() {
+    const activeUrls = [];
+    Object.values(activeTasks).forEach((task) => collectTaskThumbnailUrls(task, activeUrls));
+    completedTasks.forEach((task) => collectTaskThumbnailUrls(task, activeUrls));
+    const result = pruneUnusedThumbnails(THUMBNAILS_DIR, activeUrls);
+    if (result.removedCount > 0) {
+        log('INFO', `[Thumbnail] 已清理 ${result.removedCount} 个未引用的缩略图缓存`);
+    }
+}
+
+// 图片代理下载 (优先读取本地永久缓存，其次拉取并落盘)
+ipcMain.handle('download-image', async (event, url) => {
+    if (!url) {
+        log('WARN', '图片代理: URL 为空');
+        return null;
+    }
+
+    const cachedDataUrl = readCachedThumbnailDataUrl(THUMBNAILS_DIR, url);
+    if (cachedDataUrl) {
+        return cachedDataUrl;
+    }
+
+    const cachedInfo = await ensureThumbnailCached(url);
+    if (cachedInfo) {
+        return readCachedThumbnailDataUrl(THUMBNAILS_DIR, url);
+    }
+
+    return null;
 });
 
 function isSafeProxyImageUrl(parsedUrl) {
@@ -1544,6 +2065,9 @@ function getImageReferer(imageUrl) {
         if (hostname.includes('ytimg.com') || hostname.includes('youtube.com') || hostname.includes('googlevideo.com')) {
             return 'https://www.youtube.com/';
         }
+        if (hostname.includes('xhscdn.com') || hostname.includes('xiaohongshu.com')) {
+            return XHS_REFERER;
+        }
         return `https://${hostname}/`;
     } catch (error) {
         return 'https://www.bilibili.com/';
@@ -1564,8 +2088,19 @@ function createTaskSnapshot(task) {
     delete snapshot._request;
     delete snapshot._downloadStream;
     delete snapshot._artlistAudioUrl;
+    delete snapshot._xiaohongshuStreams;
     delete snapshot._tempFile;
-    return snapshot;
+    delete snapshot._selectedOutputDir;
+    delete snapshot._choosingOutputDir;
+    delete snapshot._outputListFile;
+    delete snapshot._downloadUrl;
+    delete snapshot._referer;
+    delete snapshot._renditionUrls;
+    delete snapshot._behanceAuthWindow;
+    if (Array.isArray(snapshot.entries)) {
+        snapshot.entries = snapshot.entries.map(({ _urls, _renditionUrls, ...rest }) => rest);
+    }
+    return enrichTaskWithThumbnailCache(snapshot);
 }
 
 function normalizeYtdlpErrorMessage(message, task) {
@@ -1589,6 +2124,14 @@ function normalizeYtdlpErrorMessage(message, task) {
             return 'YouTube 解析失败：已检测到登录态，但 JS 挑战未完成，请先更新 yt-dlp 核心后重试';
         }
         return 'YouTube 解析失败：未检测到可用的 JavaScript Runtime，请安装 Node.js 后重试';
+    }
+
+    if (rawMessage.includes('Could not authenticate you') || rawMessage.includes('Could not retrieve guest token')) {
+        return 'X (Twitter) 认证失败：请确认已在浏览器登录 x.com 并通过插件重新同步 Cookie 后重试';
+    }
+
+    if ((task?.isBehance || isBehanceUrl(task?.url)) && /HTTP Error 403|403 Forbidden/i.test(rawMessage)) {
+        return 'Behance 访问受限（403）：请检查网络并点击重试，或在弹出窗口完成页面加载验证';
     }
 
     return rawMessage;
@@ -1792,6 +2335,7 @@ async function parseArtlistTask(task) {
         }];
         task.status = 'waiting';
         sendTaskUpdate(task);
+        cacheTaskThumbnails(task);
         log('INFO', `[parseArtlistTask] 解析成功: ${task.title} - ${task.artist}`);
     } catch (error) {
         if (!activeTasks[task.task_id] || task._cancelRequested) return;
@@ -1804,11 +2348,566 @@ async function parseArtlistTask(task) {
     }
 }
 
+function requestXiaohongshuSingleHop(task, url, cookieHeader) {
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        let timer = null;
+        const chunks = [];
+        let totalBytes = 0;
+        const request = net.request({ method: 'GET', url });
+        task._request = request;
+
+        const finish = (error, value) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            if (task._request === request) task._request = null;
+            if (error) reject(error);
+            else resolve(value);
+        };
+
+        request.setHeader('User-Agent', XHS_USER_AGENT);
+        request.setHeader('Accept', 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8');
+        request.setHeader('Accept-Language', 'zh-CN,zh;q=0.9,en;q=0.8');
+        request.setHeader('Referer', XHS_REFERER);
+        if (cookieHeader) {
+            request.setHeader('Cookie', cookieHeader);
+        }
+
+        request.on('redirect', (statusCode, method, redirectUrl) => {
+            request.abort();
+            finish(null, { redirected: true, redirectUrl });
+        });
+
+        request.on('response', (response) => {
+            if (response.statusCode < 200 || response.statusCode >= 300) {
+                request.abort();
+                const error = new Error(`小红书页面请求失败（HTTP ${response.statusCode}）`);
+                error.statusCode = response.statusCode;
+                finish(error);
+                return;
+            }
+            response.on('data', (chunk) => {
+                totalBytes += chunk.length;
+                if (totalBytes > 20 * 1024 * 1024) {
+                    request.abort();
+                    finish(new Error('小红书页面超过大小限制'));
+                    return;
+                }
+                chunks.push(chunk);
+            });
+            response.on('end', () => finish(null, {
+                redirected: false,
+                finalUrl: url,
+                html: Buffer.concat(chunks).toString('utf8')
+            }));
+            response.on('error', finish);
+        });
+
+        request.on('error', finish);
+        timer = setTimeout(() => {
+            request.abort();
+            finish(new Error('小红书页面请求超时'));
+        }, 30000);
+        request.end();
+    });
+}
+
+async function requestXiaohongshuPage(task, initialUrl, maxRedirects = 8) {
+    let currentUrl = initialUrl;
+    const activeCookieFile = resolveActiveCookieFile();
+
+    for (let step = 0; step <= maxRedirects; step += 1) {
+        if (!activeTasks[task.task_id] || task._cancelRequested) {
+            throw new Error('已取消');
+        }
+        if (!isXiaohongshuUrl(currentUrl)) {
+            throw new Error('小红书页面跳转到了不受支持的地址');
+        }
+
+        const cookieHeader = buildCookieHeaderFromNetscapeFile(activeCookieFile, currentUrl);
+        const hopResult = await requestXiaohongshuSingleHop(task, currentUrl, cookieHeader);
+        if (!hopResult.redirected) {
+            return { html: hopResult.html, finalUrl: hopResult.finalUrl };
+        }
+
+        const nextUrl = new URL(hopResult.redirectUrl, currentUrl).toString();
+        currentUrl = nextUrl;
+    }
+
+    throw new Error('小红书页面重定向次数过多');
+}
+
+async function parseXiaohongshuTask(task) {
+    task._parseRequestId = (task._parseRequestId || 0) + 1;
+    const requestId = task._parseRequestId;
+    task._parseStartedAt = Date.now();
+    task.error_message = '';
+    log('INFO', `[parseXiaohongshuTask] 开始解析: ${task.url}`);
+
+    try {
+        let { html, finalUrl } = await requestXiaohongshuPage(task, task.url);
+        if (!activeTasks[task.task_id] || task._cancelRequested || task._parseRequestId !== requestId) return;
+
+        let noteIdHint = extractNoteIdFromUrl(finalUrl) || extractNoteIdFromUrl(task.url);
+        let parsed;
+        try {
+            parsed = parseXiaohongshuNote(html, finalUrl, noteIdHint);
+        } catch (firstError) {
+            const fallbackUrl = buildExploreFallbackUrl(finalUrl) || buildExploreFallbackUrl(task.url);
+            if (!fallbackUrl) throw firstError;
+
+            log('INFO', `[parseXiaohongshuTask] 尝试 /explore 路径回退解析: ${fallbackUrl}`);
+            const fallbackPage = await requestXiaohongshuPage(task, fallbackUrl);
+            if (!activeTasks[task.task_id] || task._cancelRequested || task._parseRequestId !== requestId) return;
+            finalUrl = fallbackPage.finalUrl;
+            noteIdHint = extractNoteIdFromUrl(finalUrl) || noteIdHint;
+            parsed = parseXiaohongshuNote(fallbackPage.html, finalUrl, noteIdHint);
+        }
+
+        if (!activeTasks[task.task_id] || task._cancelRequested || task._parseRequestId !== requestId) return;
+
+        task.isXiaohongshu = true;
+        task._isXhsVideo = parsed.mediaType === 'video';
+        task.author = parsed.author || '';
+        task.title = parsed.author && !parsed.title.includes(parsed.author)
+            ? `${parsed.title} - ${parsed.author}`
+            : parsed.title;
+        task.thumbnail = parsed.thumbnail || '';
+
+        if (parsed.mediaType === 'video') {
+            task.isMultiEntry = false;
+            delete task.entries;
+            task.formats = parsed.formats;
+            task._xiaohongshuStreams = parsed.streamMap;
+        } else if (parsed.mediaType === 'image') {
+            const single = parsed.entries[0];
+            task.isMultiEntry = false;
+            delete task.entries;
+            task.formats = single.formats;
+            task._xiaohongshuStreams = { [single.format_id]: single.urls };
+        } else {
+            task.isMultiEntry = true;
+            task.multiEntryUnit = '个媒体';
+            task.entries = parsed.entries.map((entry) => ({
+                id: entry.id,
+                kind: entry.kind,
+                title: entry.title,
+                thumbnail: entry.thumbnail,
+                formats: entry.formats,
+                format_id: entry.format_id,
+                selected: entry.selected,
+                ext: entry.ext,
+                _urls: entry.urls
+            }));
+            task.formats = task.entries[0]?.formats || [];
+            delete task._xiaohongshuStreams;
+        }
+
+        task.status = 'waiting';
+        sendTaskUpdate(task);
+        cacheTaskThumbnails(task);
+        log('INFO', `[parseXiaohongshuTask] 解析成功: ${task.title} (${parsed.mediaType})`);
+    } catch (error) {
+        if (!activeTasks[task.task_id] || task._cancelRequested) return;
+        task.status = 'failed';
+        task.error_message = error.message || '小红书解析失败';
+        log('ERROR', `[parseXiaohongshuTask] ${task.error_message}`);
+        sendTaskUpdate(task);
+    } finally {
+        if (task._request && task._parseRequestId === requestId) task._request = null;
+    }
+}
+
+function isTwitterUrl(rawUrl) {
+    try {
+        const hostname = new URL(String(rawUrl || '')).hostname.toLowerCase();
+        return ['x.com', 'twitter.com', 't.co'].some((d) => hostname === d || hostname.endsWith(`.${d}`));
+    } catch (error) {
+        return false;
+    }
+}
+
+function getBehanceSession() {
+    return session.fromPartition('persist:behance');
+}
+
+async function syncSyncedBehanceCookiesToSession(behanceSession) {
+    const cookieFile = resolveActiveCookieFile();
+    if (!cookieFile || !fs.existsSync(cookieFile)) return;
+
+    let rawContent = '';
+    try {
+        rawContent = fs.readFileSync(cookieFile, 'utf8');
+    } catch {
+        return;
+    }
+
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const lines = rawContent.split(/\r?\n/);
+    for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const fields = line.split('\t');
+        if (fields.length < 7) continue;
+
+        const rawDomain = fields[0].trim().toLowerCase();
+        const hostOnly = fields[1].trim().toUpperCase() === 'FALSE' && !rawDomain.startsWith('.');
+        const cleanDomain = rawDomain.replace(/^\./, '');
+        if (!cleanDomain.endsWith('behance.net') && !cleanDomain.endsWith('adobe.com')) continue;
+
+        const cookiePath = fields[2].trim() || '/';
+        const secure = fields[3].trim().toUpperCase() === 'TRUE';
+        const expires = parseInt(fields[4].trim(), 10) || 0;
+        const name = fields[5].trim();
+        const value = fields.slice(6).join('\t');
+        if (!name || (expires !== 0 && expires <= nowSeconds)) continue;
+
+        try {
+            const existing = await behanceSession.cookies.get({ name, domain: cleanDomain });
+            if (Array.isArray(existing) && existing.length > 0) continue;
+
+            const cookieUrl = `https://${cleanDomain}${cookiePath.startsWith('/') ? cookiePath : '/'}`;
+            const cookieDetails = {
+                url: cookieUrl,
+                name,
+                value,
+                path: cookiePath,
+                secure
+            };
+            if (!hostOnly) cookieDetails.domain = `.${cleanDomain}`;
+            if (expires > 0) cookieDetails.expirationDate = expires;
+            await behanceSession.cookies.set(cookieDetails);
+        } catch {
+            // 忽略受限制前导或无效域 Cookie
+        }
+    }
+}
+
+function fetchBehanceHtmlWithSession(targetUrl, behanceSession, refererUrl = '') {
+    return new Promise((resolve) => {
+        let settled = false;
+        let timer = null;
+        const chunks = [];
+        let totalBytes = 0;
+
+        const finish = (value) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            resolve(value);
+        };
+
+        try {
+            const request = net.request({ method: 'GET', url: targetUrl, session: behanceSession });
+            request.setHeader('User-Agent', BEHANCE_USER_AGENT);
+            request.setHeader('Accept', 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8');
+            request.setHeader('Accept-Language', 'zh-CN,zh;q=0.9,en;q=0.8');
+            if (refererUrl) {
+                request.setHeader('Referer', refererUrl);
+            }
+
+            request.on('response', (response) => {
+                response.on('data', (chunk) => {
+                    totalBytes += chunk.length;
+                    if (totalBytes > 20 * 1024 * 1024) {
+                        request.abort();
+                        finish({ statusCode: 0, html: '', error: '页面超过大小限制' });
+                        return;
+                    }
+                    chunks.push(chunk);
+                });
+                response.on('end', () => {
+                    finish({
+                        statusCode: response.statusCode,
+                        html: Buffer.concat(chunks).toString('utf8')
+                    });
+                });
+                response.on('error', (err) => finish({ statusCode: 0, html: '', error: err.message }));
+            });
+
+            request.on('error', (err) => finish({ statusCode: 0, html: '', error: err.message }));
+            timer = setTimeout(() => {
+                request.abort();
+                finish({ statusCode: 0, html: '', error: '请求超时' });
+            }, 25000);
+            request.end();
+        } catch (err) {
+            finish({ statusCode: 0, html: '', error: err.message });
+        }
+    });
+}
+
+function openBehanceVerificationWindow(task, targetUrl, behanceSession, requestId) {
+    return new Promise((resolve, reject) => {
+        if (!activeTasks[task.task_id] || task._cancelRequested || task._parseRequestId !== requestId) {
+            reject(new Error('已取消'));
+            return;
+        }
+
+        let settled = false;
+        let pollTimer = null;
+        let timeoutTimer = null;
+
+        const authWin = new BrowserWindow({
+            width: 1080,
+            height: 760,
+            parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
+            show: true,
+            title: 'Behance 安全验证 — 页面加载出作品后将自动解析',
+            autoHideMenuBar: true,
+            icon: APP_ICON,
+            webPreferences: {
+                session: behanceSession,
+                contextIsolation: true,
+                nodeIntegration: false
+            }
+        });
+        task._behanceAuthWindow = authWin;
+
+        const cleanup = () => {
+            if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+            if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
+            if (task._behanceAuthWindow === authWin) {
+                task._behanceAuthWindow = null;
+            }
+        };
+
+        const finishSuccess = (projectData) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (!authWin.isDestroyed()) {
+                authWin.close();
+            }
+            resolve(projectData);
+        };
+
+        const finishError = (message) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            if (!authWin.isDestroyed()) {
+                authWin.close();
+            }
+            reject(new Error(message));
+        };
+
+        let checking = false;
+        const inspectLoadedState = async () => {
+            if (settled || checking || authWin.isDestroyed()) return;
+            if (!activeTasks[task.task_id] || task._cancelRequested || task._parseRequestId !== requestId) {
+                finishError('已取消');
+                return;
+            }
+            checking = true;
+            try {
+                // 仅只读读取自然加载完成的 DOM 数据节点，不注入任何模拟交互或验证脚本
+                const rawJson = await authWin.webContents.executeJavaScript(
+                    "document.getElementById('beconfig-store_state')?.textContent || ''"
+                );
+                if (rawJson) {
+                    const projectData = extractBehanceStoreState(`<script id="beconfig-store_state">${rawJson}</script>`);
+                    if (projectData && (Array.isArray(projectData.modules) || projectData.name || projectData.title)) {
+                        log('INFO', '[Behance] 可见窗口已成功获取作品数据，自动关闭验证窗口');
+                        finishSuccess(projectData);
+                    }
+                }
+            } catch {
+                // 页面仍在跳转或加载中，忽略等待下次事件
+            } finally {
+                checking = false;
+            }
+        };
+
+        authWin.webContents.on('did-finish-load', inspectLoadedState);
+        authWin.webContents.on('did-navigate-in-page', inspectLoadedState);
+        pollTimer = setInterval(inspectLoadedState, 1000);
+        timeoutTimer = setTimeout(() => {
+            finishError('Behance 页面验证超时，请点击重试并在弹出窗口中完成页面加载');
+        }, 180000);
+
+        authWin.on('closed', () => {
+            if (!settled) {
+                finishError('已取消 Behance 页面验证，如需下载请点击重试并在弹出窗口中加载作品页');
+            }
+        });
+
+        authWin.loadURL(targetUrl, { userAgent: BEHANCE_USER_AGENT }).catch((err) => {
+            if (!settled) {
+                log('WARN', `[Behance] 验证窗口加载通知: ${err.message}`);
+            }
+        });
+    });
+}
+
+function probeEmbedVideoWithYtdlp(embedUrl, refererUrl) {
+    return new Promise((resolve) => {
+        const args = ['-J', '--no-playlist', '--no-cache-dir', '--no-update'];
+        if (refererUrl) {
+            args.push('--referer', refererUrl);
+        }
+        appendPreferredJsRuntime(args);
+        const activeCookieFile = resolveActiveCookieFile();
+        if (config.cookie_source === 'browser' && config.cookie_browser) {
+            args.push('--cookies-from-browser', config.cookie_browser);
+        } else if (activeCookieFile) {
+            args.push('--cookies', activeCookieFile);
+        }
+        args.push('--', embedUrl);
+
+        execFile(getYtdlpExePath(), args, {
+            maxBuffer: 25 * 1024 * 1024,
+            timeout: 22000,
+            env: getChildProcessEnv()
+        }, (error, stdout) => {
+            if (error || !stdout) {
+                resolve(null);
+                return;
+            }
+            try {
+                resolve(JSON.parse(stdout));
+            } catch {
+                resolve(null);
+            }
+        });
+    });
+}
+
+async function parseBehanceTask(task) {
+    task._parseRequestId = (task._parseRequestId || 0) + 1;
+    const requestId = task._parseRequestId;
+    task._parseStartedAt = Date.now();
+    task.error_message = '';
+    log('INFO', `[parseBehanceTask] 开始解析: ${task.url}`);
+
+    try {
+        const behanceSession = getBehanceSession();
+        await syncSyncedBehanceCookiesToSession(behanceSession);
+        if (!activeTasks[task.task_id] || task._cancelRequested || task._parseRequestId !== requestId) return;
+
+        let projectData = null;
+        const pageRes = await fetchBehanceHtmlWithSession(task.url, behanceSession);
+        if (!activeTasks[task.task_id] || task._cancelRequested || task._parseRequestId !== requestId) return;
+
+        if (!isBehanceChallengeResponse(pageRes.statusCode, pageRes.html)) {
+            projectData = extractBehanceStoreState(pageRes.html);
+        }
+
+        if (!projectData) {
+            log('WARN', `[parseBehanceTask] 后台请求受限 (HTTP ${pageRes.statusCode})，弹出可见窗口等待加载或验证`);
+            projectData = await openBehanceVerificationWindow(task, task.url, behanceSession, requestId);
+            if (!activeTasks[task.task_id] || task._cancelRequested || task._parseRequestId !== requestId) return;
+        }
+
+        const media = extractBehanceProjectMedia(projectData, task.url);
+        if (!media.items || media.items.length === 0) {
+            throw new Error('该 Behance 作品页中未检测到可下载的视频');
+        }
+
+        const entries = [];
+        for (const item of media.items) {
+            if (!activeTasks[task.task_id] || task._cancelRequested || task._parseRequestId !== requestId) return;
+
+            if (item.kind === 'adobe_video') {
+                let ccvSources = null;
+                if (item.ccvEmbedUrl) {
+                    const ccvRes = await fetchBehanceHtmlWithSession(item.ccvEmbedUrl, behanceSession, BEHANCE_REFERER);
+                    if (!activeTasks[task.task_id] || task._cancelRequested || task._parseRequestId !== requestId) return;
+                    if (ccvRes.statusCode >= 200 && ccvRes.statusCode < 400 && ccvRes.html) {
+                        ccvSources = extractCcvVideoSources(ccvRes.html);
+                    }
+                }
+                const renditionInfo = buildAdobeRenditionFormats(item.renditions, ccvSources);
+                if (!renditionInfo.defaultUrl || renditionInfo.formats.length === 0) continue;
+
+                entries.push({
+                    id: entries.length,
+                    title: item.title,
+                    thumbnail: ccvSources?.posterUrl || item.thumbnail || media.thumbnail || '',
+                    url: renditionInfo.defaultUrl,
+                    referer: task.url,
+                    formats: renditionInfo.formats,
+                    selected: true,
+                    format_id: renditionInfo.defaultFormatId,
+                    _renditionUrls: renditionInfo.renditionUrlMap
+                });
+            } else if (item.kind === 'embed_video' && item.embedUrl) {
+                const embedInfo = await probeEmbedVideoWithYtdlp(item.embedUrl, task.url);
+                if (!activeTasks[task.task_id] || task._cancelRequested || task._parseRequestId !== requestId) return;
+
+                const parsedFormats = embedInfo?.formats?.length
+                    ? parseVideoFormats(embedInfo.formats)
+                    : [{ format_id: 'bestvideo+bestaudio/best', resolution: '🔥 最高画质', ext: 'auto', filesize: '自动', hasAudio: true }];
+
+                const resolvedTitle = (item.title && !item.title.includes(' - 视频 '))
+                    ? item.title
+                    : (embedInfo?.title || item.title);
+
+                entries.push({
+                    id: entries.length,
+                    title: resolvedTitle,
+                    thumbnail: item.thumbnail || pickBestThumbnail(embedInfo) || media.thumbnail || '',
+                    url: item.embedUrl,
+                    referer: task.url,
+                    formats: parsedFormats,
+                    selected: true,
+                    format_id: parsedFormats[0]?.format_id || 'bestvideo+bestaudio/best'
+                });
+            }
+        }
+
+        if (entries.length === 0) {
+            throw new Error('已找到视频模块，但未能提取到可下载的视频流地址');
+        }
+
+        task.isBehance = true;
+        task.title = media.author && !media.title.includes(media.author)
+            ? `${media.title} - ${media.author}`
+            : media.title;
+        task.thumbnail = media.thumbnail || entries[0]?.thumbnail || '';
+        task.entries = entries;
+        task.formats = entries[0]?.formats || [];
+
+        if (entries.length === 1) {
+            // 修复单视频项目：直接绑定解析出的真实视频地址与 Referer
+            task._downloadUrl = entries[0].url;
+            task._referer = entries[0].referer || task.url;
+            task._renditionUrls = entries[0]._renditionUrls || null;
+        } else {
+            task._downloadUrl = '';
+            task._referer = task.url;
+            task._renditionUrls = null;
+        }
+
+        task.status = 'waiting';
+        sendTaskUpdate(task);
+        cacheTaskThumbnails(task);
+        log('INFO', `[parseBehanceTask] 解析成功: ${task.title}（共 ${entries.length} 个视频）`);
+    } catch (error) {
+        if (!activeTasks[task.task_id] || task._cancelRequested || task._parseRequestId !== requestId) return;
+        task.status = 'failed';
+        task.error_message = error.message || 'Behance 解析失败';
+        log('ERROR', `[parseBehanceTask] ${task.error_message}`);
+        sendTaskUpdate(task);
+    }
+}
+
 function parseFormats(task, attempt = 1) {
     if (!task || task._cancelRequested) return;
 
     if (isArtlistUrl(task.url)) {
         parseArtlistTask(task);
+        return;
+    }
+
+    if (isXiaohongshuUrl(task.url)) {
+        parseXiaohongshuTask(task);
+        return;
+    }
+
+    if (isBehanceUrl(task.url)) {
+        parseBehanceTask(task);
         return;
     }
 
@@ -1828,10 +2927,13 @@ function parseFormats(task, attempt = 1) {
 
     // Cookie logic (same as downloadVideo)
     const activeCookieFile = resolveActiveCookieFile();
-    if (config.cookie_source === 'browser' && config.cookie_browser) {
-        args.push('--cookies-from-browser', config.cookie_browser);
-    } else if (activeCookieFile) {
-        args.push('--cookies', activeCookieFile);
+    const usedCookies = !task._skipCookies && Boolean((config.cookie_source === 'browser' && config.cookie_browser) || activeCookieFile);
+    if (!task._skipCookies) {
+        if (config.cookie_source === 'browser' && config.cookie_browser) {
+            args.push('--cookies-from-browser', config.cookie_browser);
+        } else if (activeCookieFile) {
+            args.push('--cookies', activeCookieFile);
+        }
     }
 
     log('INFO', `[parseFormats] 执行命令: yt-dlp ${args.join(' ')}`);
@@ -1849,6 +2951,19 @@ function parseFormats(task, attempt = 1) {
             log('ERROR', `[parseFormats] System PATH: ${process.env.PATH}`);
 
             const rawMessage = `${stderr || ''}\n${error.message || ''}`;
+            const isRetriableXAuth = attempt === 1
+                && usedCookies
+                && isTwitterUrl(task.url)
+                && /Could not authenticate you|No video could be found|HTTP Error 40[13]/i.test(rawMessage);
+            if (isRetriableXAuth) {
+                log('WARN', '[parseFormats] X (Twitter) Cookie 认证失败，自动切换访客模式重试一次');
+                task._skipCookies = true;
+                if (activeTasks[task.task_id] && !task._cancelRequested && task._parseRequestId === currentParseRequestId) {
+                    parseFormats(task, attempt + 1);
+                }
+                return;
+            }
+
             const isRetriableVimeo503 = attempt === 1
                 && task.url.includes('vimeo.com')
                 && /503|service unavailable/i.test(rawMessage);
@@ -1900,6 +3015,7 @@ function parseFormats(task, attempt = 1) {
                 task.formats = task.entries[0]?.formats || [];
                 task.status = 'waiting';
                 sendTaskUpdate(task);
+                cacheTaskThumbnails(task);
             } else {
                 // 单视频处理（原有逻辑）
                 task.title = info.title || task.url;
@@ -1907,6 +3023,7 @@ function parseFormats(task, attempt = 1) {
                 task.formats = parseVideoFormats(info.formats || []);
                 task.status = 'waiting';
                 sendTaskUpdate(task);
+                cacheTaskThumbnails(task);
             }
         } catch (e) {
             task.status = 'failed';
@@ -2299,6 +3416,10 @@ function cleanupCancelledArtifacts(task) {
             removeFileSafely(task._tempFile);
             task._tempFile = null;
         }
+        if (task._outputListFile) {
+            cleanupOutputListFile(task._outputListFile);
+            task._outputListFile = '';
+        }
 
         const safeBaseName = sanitizeFileBase(task.title);
         const outputDir = task.output_dir || config.output_dir;
@@ -2308,7 +3429,7 @@ function cleanupCancelledArtifacts(task) {
         entries.forEach((name) => {
             const lowerName = name.toLowerCase();
             const matchesBase = name.startsWith(safeBaseName);
-            const isTemp = lowerName.endsWith('.part') || lowerName.endsWith('.ytdl') || lowerName.endsWith('.temp');
+            const isTemp = lowerName.endsWith('.part') || lowerName.endsWith('.ytdl') || lowerName.endsWith('.temp') || lowerName.endsWith('.aria2');
             if (matchesBase && isTemp) {
                 removeFileSafely(path.join(outputDir, name));
             }
@@ -2326,21 +3447,24 @@ function sanitizeFileBase(name) {
         .trim() || 'video';
 }
 
-function createUniqueOutputTemplate(title, preferredExt) {
+function createUniqueOutputTemplate(title, preferredExt, targetDir = config.output_dir) {
+    const outputDir = path.resolve(targetDir || config.output_dir);
     const safeBaseName = sanitizeFileBase(title);
     let candidateBase = safeBaseName;
     let suffix = 1;
 
-    while (fs.existsSync(path.join(config.output_dir, `${candidateBase}.${preferredExt}`))) {
+    const extensions = new Set([preferredExt, 'mp4', 'mkv', 'webm', 'mov', 'flv', 'avi', 'ts']);
+    while ([...extensions].some(ext => fs.existsSync(path.join(outputDir, candidateBase + '.' + ext)))) {
         candidateBase = `${safeBaseName}_${suffix}`;
         suffix += 1;
     }
 
-    return path.join(config.output_dir, `${candidateBase}.%(ext)s`);
+    return path.join(outputDir, `${candidateBase}.%(ext)s`);
 }
 
-function isCompletedFileNameBusy(baseName, preferredExt) {
-    return fs.existsSync(path.join(config.output_dir, `${baseName}.${preferredExt}`));
+function isCompletedFileNameBusy(baseName, preferredExt, targetDir = config.output_dir) {
+    const outputDir = path.resolve(targetDir || config.output_dir);
+    return fs.existsSync(path.join(outputDir, `${baseName}.${preferredExt}`));
 }
 
 function buildDownloadFormatSelector(task, preferredContainer) {
@@ -2394,8 +3518,9 @@ function downloadArtlistAudio(task) {
         return;
     }
 
-    fs.mkdirSync(path.resolve(config.output_dir), { recursive: true });
-    task.output_dir = path.resolve(config.output_dir);
+    const outputDir = path.resolve(task._selectedOutputDir || task.output_dir || config.output_dir);
+    fs.mkdirSync(outputDir, { recursive: true });
+    task.output_dir = outputDir;
     task.output_files = [];
     task.startTime = Date.now();
     task.progress = 0;
@@ -2540,50 +3665,535 @@ function downloadArtlistAudio(task) {
     request.end();
 }
 
-function downloadVideo(task) {
+function createUniqueMediaOutputPath(outputDir, rawBaseName, extension) {
+    const baseName = sanitizeFileBase(rawBaseName).slice(0, 180);
+    let candidate = path.join(outputDir, `${baseName}.${extension}`);
+    let suffix = 1;
+    while (fs.existsSync(candidate) || fs.existsSync(`${candidate}.part`)) {
+        candidate = path.join(outputDir, `${baseName} (${suffix}).${extension}`);
+        suffix += 1;
+    }
+    return candidate;
+}
+
+function downloadSingleMediaUrl(task, mediaUrl, {
+    outputDir,
+    baseName,
+    fallbackExt = 'mp4',
+    resolveExtension,
+    recordTarget,
+    onProgress
+}) {
+    return new Promise((resolve, reject) => {
+        if (!isSafeXiaohongshuMediaUrl(mediaUrl)) {
+            reject(new Error('小红书媒体地址无效或不受支持'));
+            return;
+        }
+
+        const request = net.request({ method: 'GET', url: mediaUrl });
+        task._request = request;
+        let settled = false;
+        let timer = null;
+        let outputPath = '';
+        let tempPath = '';
+        let stream = null;
+        let receivedBytes = 0;
+        const startedAt = Date.now();
+
+        const cleanupTemp = () => {
+            removeFileSafely(tempPath);
+        };
+
+        const finishError = (error) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            const activeStream = stream;
+            if (activeStream) {
+                activeStream.close(() => cleanupTemp());
+            } else {
+                cleanupTemp();
+            }
+            if (task._request === request) task._request = null;
+            if (task._downloadStream === stream) task._downloadStream = null;
+            if (task._tempFile === tempPath) task._tempFile = null;
+            reject(error);
+        };
+
+        request.setHeader('User-Agent', XHS_USER_AGENT);
+        request.setHeader('Referer', XHS_REFERER);
+        request.setHeader('Origin', XHS_ORIGIN);
+        request.setHeader('Accept', '*/*');
+
+        request.on('redirect', (statusCode, method, redirectUrl) => {
+            const nextUrl = new URL(redirectUrl, mediaUrl).toString();
+            if (!isSafeXiaohongshuMediaUrl(nextUrl)) {
+                request.abort();
+                finishError(new Error('小红书媒体重定向到了不受支持的地址'));
+                return;
+            }
+            request.followRedirect();
+        });
+
+        request.on('response', (response) => {
+            if (response.statusCode < 200 || response.statusCode >= 300) {
+                request.abort();
+                finishError(new Error(`媒体请求失败（HTTP ${response.statusCode}）`));
+                return;
+            }
+
+            const contentTypeHeader = response.headers['content-type'];
+            const contentType = Array.isArray(contentTypeHeader) ? contentTypeHeader[0] : (contentTypeHeader || '');
+            const contentLengthHeader = response.headers['content-length'];
+            const contentLength = Number(Array.isArray(contentLengthHeader) ? contentLengthHeader[0] : contentLengthHeader);
+            const extension = resolveExtension(mediaUrl, contentType, fallbackExt);
+            outputPath = createUniqueMediaOutputPath(outputDir, baseName, extension);
+            tempPath = `${outputPath}.part`;
+            task._tempFile = tempPath;
+            const totalSize = Number.isFinite(contentLength) && contentLength > 0 ? formatBytes(contentLength) : '';
+
+            try {
+                stream = fs.createWriteStream(tempPath);
+                task._downloadStream = stream;
+            } catch (error) {
+                finishError(error);
+                return;
+            }
+
+            response.on('data', (chunk) => {
+                if (settled || task._cancelRequested) return;
+                receivedBytes += chunk.length;
+                if (!stream.write(chunk)) response.pause();
+
+                const progress = contentLength > 0 ? Math.min(99.9, receivedBytes / contentLength * 100) : 0;
+                const elapsedSeconds = Math.max((Date.now() - startedAt) / 1000, 0.1);
+                const speed = `${formatBytes(receivedBytes / elapsedSeconds)}/s`;
+                const eta = contentLength > 0 ? formatEta((contentLength - receivedBytes) / (receivedBytes / elapsedSeconds)) : '';
+                onProgress({ progress, speed, eta, totalSize: totalSize || formatBytes(receivedBytes) });
+            });
+            stream.on('drain', () => response.resume());
+
+            response.on('end', () => {
+                if (settled || task._cancelRequested) {
+                    cleanupTemp();
+                    finishError(new Error('已取消'));
+                    return;
+                }
+                stream.end(() => {
+                    try {
+                        fs.renameSync(tempPath, outputPath);
+                        recordTaskOutputFile(recordTarget, outputPath);
+                        settled = true;
+                        if (timer) clearTimeout(timer);
+                        if (task._request === request) task._request = null;
+                        if (task._downloadStream === stream) task._downloadStream = null;
+                        if (task._tempFile === tempPath) task._tempFile = null;
+
+                        const durationMs = Date.now() - startedAt;
+                        const duration = `${Math.floor(durationMs / 60000).toString().padStart(2, '0')}:${Math.floor((durationMs % 60000) / 1000).toString().padStart(2, '0')}`;
+                        resolve({
+                            outputPath,
+                            extension,
+                            totalSize: totalSize || formatBytes(receivedBytes),
+                            duration
+                        });
+                    } catch (error) {
+                        finishError(error);
+                    }
+                });
+            });
+
+            response.on('error', finishError);
+            stream.on('error', finishError);
+        });
+
+        request.on('error', finishError);
+        timer = setTimeout(() => {
+            request.abort();
+            finishError(new Error('小红书媒体下载超时'));
+        }, 10 * 60 * 1000);
+        request.end();
+    });
+}
+
+async function downloadDirectMediaUrls(task, urls, options) {
+    const safeUrls = (Array.isArray(urls) ? urls : []).filter((url) => isSafeXiaohongshuMediaUrl(url));
+    if (safeUrls.length === 0) {
+        throw new Error('未找到可用的小红书媒体地址');
+    }
+
+    let lastError = null;
+    for (const candidateUrl of safeUrls) {
+        if (task._cancelRequested || task.status === 'cancelled') {
+            throw new Error('已取消');
+        }
+        try {
+            return await downloadSingleMediaUrl(task, candidateUrl, options);
+        } catch (error) {
+            lastError = error;
+            if (task._cancelRequested || task.status === 'cancelled') {
+                throw error;
+            }
+            log('WARN', `[Xiaohongshu] 候选地址下载失败，尝试备用地址: ${error.message}`);
+        }
+    }
+
+    throw lastError || new Error('小红书媒体下载失败');
+}
+
+async function finalizeVideo(task, target = task) {
+    if (task._transcodeMode === 'off') return '';
+    const cancelled = () => task._cancelRequested || task.status === 'cancelled' || activeTasks[task.task_id] !== task;
+    const files = target.output_files;
+    if (!files?.length) throw new Error('未找到下载文件，无法检查编码');
+    let summary = '';
+    const originals = [];
+    const onProgress = (label, percent) => {
+        if (cancelled()) return;
+        task.status = 'processing';
+        task.processingLabel = label;
+        target.progress = percent;
+        target.speed = '';
+        target.eta = '';
+        sendTaskUpdate(task);
+    };
+    try {
+        for (let i = 0; i < files.length; i++) {
+            if (cancelled()) return '';
+            const file = files[i];
+            onProgress('检查视频编码', 0);
+            const result = await convertVideo(file, {
+                resources: RESOURCES_DIR,
+                mode: task._transcodeMode,
+                cancelled, onProgress,
+                onProcess: child => { task._process = child; },
+                log: (level, message) => log(level, '[转码] ' + message)
+            });
+            files[i] = result.file;
+            if (result.keptOriginal) originals.push(file);
+            if (result.summary) summary = result.summary;
+        }
+        files.push(...originals);
+        target.totalSize = formatBytes(computeOutputFilesTotalBytes(files));
+        return summary;
+    } catch (err) {
+        if (cancelled()) return '';
+        log('ERROR', '[转码] ' + err.message);
+        throw new Error('转码失败，已保留原文件。' + err.message);
+    } finally {
+        task.processingLabel = '';
+        if (!cancelled() && task !== target) task.status = 'downloading';
+    }
+}
+
+function collectDownloadedFiles(target, outputListFile) {
+    // Windows 控制台可能用系统编码，优先使用 yt-dlp 写入的 UTF-8 文件清单。
+    const paths = readOutputPathsFromFile(outputListFile);
+    if (paths.length) {
+        target.output_files = [];
+        paths.forEach(p => recordTaskOutputFile(target, p));
+    }
+    cleanupOutputListFile(outputListFile);
+}
+
+async function downloadXiaohongshuSingle(task) {
+    const outputDir = path.resolve(task._selectedOutputDir || task.output_dir || config.output_dir);
+    fs.mkdirSync(outputDir, { recursive: true });
+    task.output_dir = outputDir;
+    task.output_files = [];
+    task.startTime = Date.now();
+    task.progress = 0;
+    task.totalSize = '';
+    task._cancelRequested = false;
+
+    const selectedFormat = (task.formats || []).find((item) => item.format_id === task.format_id) || task.formats?.[0];
+    const formatId = selectedFormat?.format_id || task.format_id;
+    const urls = task._xiaohongshuStreams?.[formatId] || Object.values(task._xiaohongshuStreams || {})[0] || [];
+    const fallbackExt = selectedFormat?.ext || 'mp4';
+
+    try {
+        const result = await downloadDirectMediaUrls(task, urls, {
+            outputDir,
+            baseName: task.title || '小红书笔记',
+            fallbackExt,
+            resolveExtension: guessXiaohongshuExtension,
+            recordTarget: task,
+            onProgress: ({ progress, speed, eta, totalSize }) => {
+                if (task._cancelRequested) return;
+                task.progress = progress;
+                task.speed = speed;
+                task.eta = eta;
+                task.totalSize = totalSize;
+                task.status = 'downloading';
+                sendTaskUpdate(task);
+            }
+        });
+
+        if (task._cancelRequested || task.status === 'cancelled') return;
+
+        const summary = task._isXhsVideo ? await finalizeVideo(task) : '';
+        if (task._cancelRequested || task.status === 'cancelled') return;
+        task.progress = 100;
+        task.status = 'completed';
+        task.finishTime = Date.now();
+        task.duration = result.duration;
+        if (!summary) task.totalSize = result.totalSize;
+        const label = selectedFormat?.resolution || '原格式';
+        task.format_summary = summary ? '小红书 · ' + summary : `小红书 · ${label} · ${result.extension.toUpperCase()}`;
+
+        completedTasks.unshift({
+            task_id: task.task_id,
+            title: task.title,
+            url: task.url,
+            thumbnail: task.thumbnail,
+            status: 'completed',
+            isXiaohongshu: true,
+            format_id: task.format_id,
+            format_summary: task.format_summary,
+            totalSize: task.totalSize,
+            duration: task.duration,
+            finishTime: task.finishTime,
+            output_dir: task.output_dir,
+            output_files: task.output_files
+        });
+        saveTasks(completedTasks);
+        delete activeTasks[task.task_id];
+        sendTaskUpdate(task);
+    } catch (error) {
+        if (task._cancelRequested || task.status === 'cancelled') return;
+        task.status = 'failed';
+        task.error_message = error.message || '小红书下载失败';
+        sendTaskUpdate(task);
+    }
+}
+
+async function downloadXiaohongshuEntries(task) {
+    const selectedEntries = (task.entries || []).filter((e) => e.selected);
+    const outputDir = path.resolve(task._selectedOutputDir || task.output_dir || config.output_dir);
+    fs.mkdirSync(outputDir, { recursive: true });
+    task.output_dir = outputDir;
+    task.startTime = Date.now();
+    task._cancelRequested = false;
+    task._cancelledProcessPid = 0;
+
+    if (selectedEntries.length === 0) {
+        task.status = 'failed';
+        task.error_message = '请至少选择一个媒体文件';
+        sendTaskUpdate(task);
+        return;
+    }
+
+    selectedEntries.forEach((entry) => {
+        entry.status = 'waiting';
+        entry.progress = 0;
+        entry.speed = '';
+        entry.eta = '';
+    });
+
+    for (let index = 0; index < selectedEntries.length; index += 1) {
+        if (task._cancelRequested || task.status === 'cancelled') {
+            return;
+        }
+
+        const entry = selectedEntries[index];
+        entry.status = 'downloading';
+        entry.progress = 0;
+        entry.output_dir = outputDir;
+        entry.output_files = [];
+        task.currentEntryIndex = index;
+        task.currentEntryTitle = entry.title;
+        sendTaskUpdate(task);
+
+        const baseName = `${sanitizeFileBase(task.title)}_${String(index + 1).padStart(2, '0')}`;
+        try {
+            const result = await downloadDirectMediaUrls(task, entry._urls, {
+                outputDir,
+                baseName,
+                fallbackExt: entry.ext || 'webp',
+                resolveExtension: guessXiaohongshuExtension,
+                recordTarget: entry,
+                onProgress: ({ progress, speed, eta, totalSize }) => {
+                    if (task._cancelRequested) return;
+                    entry.progress = progress;
+                    entry.speed = speed;
+                    entry.eta = eta;
+                    entry.totalSize = totalSize;
+                    const totalProgress = selectedEntries.reduce((acc, item) => acc + (item.progress || 0), 0);
+                    task.progress = Math.round(totalProgress / selectedEntries.length);
+                    sendTaskUpdate(task);
+                }
+            });
+
+            if (task._cancelRequested || task.status === 'cancelled') return;
+
+            const summary = entry.kind === 'livephoto' ? await finalizeVideo(task, entry) : '';
+            if (task._cancelRequested || task.status === 'cancelled') return;
+            entry.status = 'completed';
+            entry.progress = 100;
+            entry.duration = result.duration;
+            if (!summary) entry.totalSize = result.totalSize;
+            entry.finishTime = Date.now();
+        } catch (error) {
+            if (task._cancelRequested || task.status === 'cancelled') return;
+            log('ERROR', `[Xiaohongshu] 条目下载失败 (${entry.title}): ${error.message}`);
+            entry.status = 'failed';
+            entry.error_message = error.message || '下载失败';
+        }
+    }
+
+    if (task._cancelRequested || task.status === 'cancelled') return;
+
+    const completedEntries = selectedEntries.filter((entry) => entry.status === 'completed');
+    if (completedEntries.length === 0) {
+        task.status = 'failed';
+        task.error_message = '选中内容全部下载失败';
+        sendTaskUpdate(task);
+        return;
+    }
+
+    const durationMs = Date.now() - task.startTime;
+    task.duration = `${Math.floor(durationMs / 60000).toString().padStart(2, '0')}:${Math.floor((durationMs % 60000) / 1000).toString().padStart(2, '0')}`;
+    task.status = 'completed';
+    task.finishTime = Date.now();
+    task.progress = 100;
+    task.format_summary = `小红书图文 · ${completedEntries.length}/${selectedEntries.length} 个文件`;
+
+    completedTasks.unshift({
+        task_id: task.task_id,
+        title: task.title,
+        url: task.url,
+        thumbnail: task.thumbnail,
+        status: 'completed',
+        format_summary: task.format_summary,
+        duration: task.duration,
+        finishTime: task.finishTime,
+        isXiaohongshu: true,
+        isMultiEntry: true,
+        multiEntryUnit: '个媒体',
+        output_dir: task.output_dir,
+        entries: selectedEntries.map((entry) => ({
+            id: entry.id,
+            kind: entry.kind,
+            title: entry.title,
+            thumbnail: entry.thumbnail,
+            status: entry.status,
+            totalSize: entry.totalSize,
+            duration: entry.duration,
+            finishTime: entry.finishTime,
+            output_dir: entry.output_dir,
+            output_files: entry.output_files
+        }))
+    });
+    saveTasks(completedTasks);
+    delete activeTasks[task.task_id];
+    sendTaskUpdate(task);
+}
+
+async function resolveAria2Args(targetUrl) {
+    if (config.multi_thread_download === false || !fs.existsSync(BUNDLED_ARIA2_EXE)) {
+        return [];
+    }
+
+    try {
+        const rawProxy = await session.defaultSession.resolveProxy(targetUrl);
+        const proxyInfo = parseChromiumProxyString(rawProxy);
+        if (!proxyInfo.supported) {
+            log('INFO', `[Download] 当前为纯 SOCKS 代理，回退原生单连接下载`);
+            return [];
+        }
+
+        const threads = [8, 16].includes(Number(config.download_threads))
+            ? Number(config.download_threads)
+            : 16;
+        const aria2Args = buildAria2DownloaderArgs({
+            connections: threads,
+            proxyUrl: proxyInfo.proxyUrl
+        });
+        log('INFO', `[Download] 已启用 aria2c ${threads} 线程加速 (${proxyInfo.mode})`);
+        return aria2Args;
+    } catch (error) {
+        log('WARN', `[Download] 代理检测异常，跳过 aria2c: ${error.message}`);
+        return [];
+    }
+}
+
+function applyProgressLineToTarget(task, target, line, onUpdated) {
+    const aria2Progress = parseAria2ProgressLine(line);
+    if (aria2Progress) {
+        if (task._cancelRequested) return true;
+        target.progress = aria2Progress.progress;
+        target.status = 'downloading';
+        if (aria2Progress.totalSize) target.totalSize = aria2Progress.totalSize;
+        if (aria2Progress.speed) target.speed = aria2Progress.speed;
+        if (aria2Progress.eta) target.eta = aria2Progress.eta;
+        onUpdated();
+        return true;
+    }
+
+    const match = line.match(/\[download\]\s+([\d.]+)%/);
+    if (match) {
+        if (task._cancelRequested) return true;
+        target.progress = parseFloat(match[1]);
+        target.status = 'downloading';
+
+        const sizeMatch = line.match(/of\s+~?([\d\.]+[KMG]iB)/);
+        if (sizeMatch) target.totalSize = sizeMatch[1];
+
+        const speedMatch = line.match(/at\s+([^\s]+)/);
+        if (speedMatch) target.speed = speedMatch[1];
+
+        const etaMatch = line.match(/ETA\s+([^\s]+)/);
+        if (etaMatch) target.eta = etaMatch[1];
+
+        onUpdated();
+        return true;
+    }
+
+    return false;
+}
+
+async function downloadVideo(task) {
     if (task.isArtlist) {
         downloadArtlistAudio(task);
         return;
     }
-
-    const preferredContainer = getPreferredContainer(task);
-    const formatStr = buildDownloadFormatSelector(task, preferredContainer);
-    const outputTemplate = createUniqueOutputTemplate(task.title, preferredContainer);
-    const args = [
-        '--format', formatStr,
-        '--output', outputTemplate,
-        '--no-playlist',
-        '--no-cache-dir',
-        '--no-update',
-        '--no-simulate',
-        '--progress',
-        '--newline',
-        '--print', `after_move:${YTDLP_OUTPUT_MARKER}%(filepath)s`,
-        task.url
-    ];
-    if (preferredContainer === 'mp4') {
-        args.splice(args.length - 1, 0, '--merge-output-format', 'mp4', '--remux-video', 'mp4');
-    } else {
-        args.splice(args.length - 1, 0, '--merge-output-format', preferredContainer);
+    if (task.isXiaohongshu) {
+        downloadXiaohongshuSingle(task);
+        return;
     }
-    appendPreferredJsRuntime(args);
 
+    const outputDir = path.resolve(task._selectedOutputDir || task.output_dir || config.output_dir);
+    fs.mkdirSync(outputDir, { recursive: true });
+    const preferredContainer = getPreferredContainer(task);
+    const selectedRenditionUrl = task._renditionUrls?.[task.format_id];
+    const targetDownloadUrl = selectedRenditionUrl || task._downloadUrl || task.url;
+    const formatStr = selectedRenditionUrl
+        ? 'best/bestvideo+bestaudio'
+        : buildDownloadFormatSelector(task, preferredContainer);
+    const outputTemplate = createUniqueOutputTemplate(task.title, preferredContainer, outputDir);
+    const outputListFile = createOutputListFilePath(task.task_id, 'video');
+    task._outputListFile = outputListFile;
     task.startTime = Date.now();
-    task.output_dir = path.resolve(config.output_dir);
+    task.output_dir = outputDir;
     task.output_files = [];
+    task._cancelRequested = false;
+    task._cancelledProcessPid = 0;
 
-    // Cookie logic
-    const activeCookieFile = resolveActiveCookieFile();
-    if (config.cookie_source === 'browser' && config.cookie_browser) {
-        args.push('--cookies-from-browser', config.cookie_browser);
-    } else if (activeCookieFile) {
-        args.push('--cookies', activeCookieFile);
+    const args = buildDownloadArgs({
+        url: targetDownloadUrl, format: formatStr, outputTemplate, outputListFile,
+        container: preferredContainer,
+        runtime: getPreferredJsRuntime(),
+        cookieBrowser: !task._skipCookies && config.cookie_source === 'browser' && config.cookie_browser,
+        cookieFile: !task._skipCookies && resolveActiveCookieFile(),
+        aria2Args: await resolveAria2Args(targetDownloadUrl),
+        referer: task._referer || ''
+    });
+    if (!activeTasks[task.task_id] || task._cancelRequested || task.status === 'cancelled') {
+        return;
     }
 
     const proc = spawn(getYtdlpExePath(), args, { env: getChildProcessEnv(), windowsHide: true });
     task._process = proc;
-    task._cancelRequested = false;
-    task._cancelledProcessPid = 0;
     let stderrOutput = '';
 
     const outputParser = createYtdlpOutputParser(task, (line) => {
@@ -2598,26 +4208,7 @@ function downloadVideo(task) {
             return;
         }
 
-        // 解析进度, 速度, ETA
-        // [download]  23.5% of 10.00MiB at 2.50MiB/s ETA 00:05
-        const match = line.match(/\[download\]\s+([\d.]+)%/);
-        if (match) {
-            if (task._cancelRequested) return;
-            task.progress = parseFloat(match[1]);
-            task.status = 'downloading';
-
-            // Extract Total Size
-            const sizeMatch = line.match(/of\s+~?([\d\.]+[KMG]iB)/);
-            if (sizeMatch) task.totalSize = sizeMatch[1];
-
-            const speedMatch = line.match(/at\s+([^\s]+)/);
-            if (speedMatch) task.speed = speedMatch[1];
-
-            const etaMatch = line.match(/ETA\s+([^\s]+)/);
-            if (etaMatch) task.eta = etaMatch[1];
-
-            sendTaskUpdate(task);
-        }
+        applyProgressLineToTarget(task, task, line, () => sendTaskUpdate(task));
     });
     proc.stdout.on('data', (data) => {
         outputParser.push(data.toString());
@@ -2626,11 +4217,18 @@ function downloadVideo(task) {
     proc.stderr.on('data', (data) => {
         const text = data.toString();
         stderrOutput += text;
+        text.split(/[\r\n]+/).forEach((line) => {
+            if (line) applyProgressLineToTarget(task, task, line, () => sendTaskUpdate(task));
+        });
         console.error('yt-dlp stderr:', text);
     });
 
-    proc.on('close', (code) => {
+    proc.on('close', async (code) => {
         outputParser.flush();
+        collectDownloadedFiles(task, outputListFile);
+        if (task._outputListFile === outputListFile) {
+            task._outputListFile = '';
+        }
         if (task._process === proc) {
             task._process = null;
         }
@@ -2640,8 +4238,22 @@ function downloadVideo(task) {
         }
 
         if (code === 0) {
+            try {
+                task.format_summary = await finalizeVideo(task) || getFormatSummary(task);
+            } catch (err) {
+                task.status = 'failed';
+                task.error_message = err.message;
+                sendTaskUpdate(task);
+                return;
+            }
+            if (task._cancelRequested || task.status === 'cancelled') return;
             task.status = 'completed';
             task.progress = 100;
+
+            const realBytes = computeOutputFilesTotalBytes(task.output_files);
+            if (realBytes > 0) {
+                task.totalSize = formatBytes(realBytes);
+            }
 
             // Calculate Duration
             const durationMs = Date.now() - (task.startTime || Date.now());
@@ -2649,7 +4261,7 @@ function downloadVideo(task) {
             const seconds = Math.floor((durationMs % 60000) / 1000);
             task.duration = `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
             task.finishTime = Date.now();
-            task.format_summary = getFormatSummary(task);
+
 
             // 添加到已完成列表
             completedTasks.unshift({
@@ -2682,7 +4294,9 @@ function downloadVideo(task) {
 // Behance 多视频下载
 function downloadBehanceVideos(task) {
     const selectedEntries = task.entries.filter(e => e.selected);
-    task.output_dir = path.resolve(config.output_dir);
+    const outputDir = path.resolve(task._selectedOutputDir || task.output_dir || config.output_dir);
+    fs.mkdirSync(outputDir, { recursive: true });
+    task.output_dir = outputDir;
     if (selectedEntries.length === 0) {
         task.status = 'completed';
         task.finishTime = new Date().toISOString();
@@ -2700,7 +4314,7 @@ function downloadBehanceVideos(task) {
 
     let currentIndex = 0;
 
-    function downloadNextEntry() {
+    async function downloadNextEntry() {
         if (task._cancelRequested || task.status === 'cancelled') {
             return;
         }
@@ -2712,6 +4326,11 @@ function downloadBehanceVideos(task) {
                 task.error_message = '选中视频全部下载失败';
                 sendTaskUpdate(task);
                 return;
+            }
+
+            const totalRealBytes = computeOutputFilesTotalBytes(selectedEntries.flatMap((e) => e.output_files || []));
+            if (totalRealBytes > 0) {
+                task.totalSize = formatBytes(totalRealBytes);
             }
 
             // 全部或部分下载完成
@@ -2764,34 +4383,31 @@ function downloadBehanceVideos(task) {
 
         log('INFO', `[Behance] 下载视频 ${currentIndex + 1}/${selectedEntries.length}: ${entry.title}`);
 
-        // 构建下载参数 (与之前相同)
-        let formatStr = entry.format_id || 'bestvideo+bestaudio/best';
-        if (/^\d+$/.test(formatStr)) {
+        // 构建下载参数（支持 Adobe 原生直链分段映射与内嵌视频 Referer 透传）
+        const selectedEntryRenditionUrl = entry._renditionUrls?.[entry.format_id];
+        const entryTargetUrl = selectedEntryRenditionUrl || entry.url;
+        let formatStr = selectedEntryRenditionUrl
+            ? 'best/bestvideo+bestaudio'
+            : (entry.format_id || 'bestvideo+bestaudio/best');
+        if (!selectedEntryRenditionUrl && /^\d+$/.test(formatStr)) {
             formatStr = `${formatStr}+bestaudio/best`;
         }
 
-        const outputTemplate = createUniqueOutputTemplate(`${entry.title}_${currentIndex + 1}`, 'mp4');
-        entry.output_dir = path.resolve(config.output_dir);
+        const outputTemplate = createUniqueOutputTemplate(`${entry.title}_${currentIndex + 1}`, 'mp4', outputDir);
+        const outputListFile = createOutputListFilePath(task.task_id, `e${currentIndex}`);
+        task._outputListFile = outputListFile;
+        entry.output_dir = outputDir;
         entry.output_files = [];
-        const args = [
-            '-f', formatStr,
-            '-o', outputTemplate,
-            '--no-playlist',
-            '--embed-thumbnail',
-            '--no-cache-dir',
-            '--no-update',
-            '--no-simulate',
-            '--progress',
-            '--newline',
-            '--print', `after_move:${YTDLP_OUTPUT_MARKER}%(filepath)s`,
-            entry.url
-        ];
-        args.splice(args.length - 1, 0, '--merge-output-format', 'mp4', '--remux-video', 'mp4');
-        appendPreferredJsRuntime(args);
-
-        const activeCookieFile = resolveActiveCookieFile();
-        if (activeCookieFile) {
-            args.push('--cookies', activeCookieFile);
+        const args = buildDownloadArgs({
+            url: entryTargetUrl, format: formatStr, outputTemplate, outputListFile,
+            embedThumbnail: true,
+            runtime: getPreferredJsRuntime(),
+            cookieFile: resolveActiveCookieFile(),
+            aria2Args: await resolveAria2Args(entryTargetUrl),
+            referer: entry.referer || task.url || ''
+        });
+        if (!activeTasks[task.task_id] || task._cancelRequested || task.status === 'cancelled') {
+            return;
         }
 
         const proc = spawn(getYtdlpExePath(), args, { env: getChildProcessEnv(), windowsHide: true });
@@ -2799,32 +4415,21 @@ function downloadBehanceVideos(task) {
         task._cancelledProcessPid = 0;
         let stderrOutput = '';
 
+        const updateBehanceEntryProgress = () => {
+            const totalProgress = selectedEntries.reduce((acc, e) => acc + (e.progress || 0), 0);
+            task.progress = Math.round(totalProgress / selectedEntries.length);
+            sendTaskUpdate(task);
+        };
+
         const outputParser = createYtdlpOutputParser(entry, (line) => {
-            // 解析进度、速度、ETA
-            // [download]  23.5% of 10.00MiB at 2.50MiB/s ETA 00:05
+            if (applyProgressLineToTarget(task, entry, line, updateBehanceEntryProgress)) {
+                return;
+            }
             const progressMatch = line.match(/(\d+\.?\d*)%/);
             if (progressMatch) {
                 if (task._cancelRequested) return;
-                const entryProgress = parseFloat(progressMatch[1]);
-                entry.progress = entryProgress;
-
-                // 解析文件大小
-                const sizeMatch = line.match(/of\s+~?([\d\.]+[KMG]iB)/);
-                if (sizeMatch) entry.totalSize = sizeMatch[1];
-
-                // 解析速度
-                const speedMatch = line.match(/at\s+([^\s]+)/);
-                if (speedMatch) entry.speed = speedMatch[1];
-
-                // 解析剩余时间
-                const etaMatch = line.match(/ETA\s+([^\s]+)/);
-                if (etaMatch) entry.eta = etaMatch[1];
-
-                // 更新总进度
-                const totalProgress = selectedEntries.reduce((acc, e) => acc + (e.progress || 0), 0);
-                task.progress = Math.round(totalProgress / selectedEntries.length);
-
-                sendTaskUpdate(task);
+                entry.progress = parseFloat(progressMatch[1]);
+                updateBehanceEntryProgress();
             }
         });
         proc.stdout.on('data', (data) => {
@@ -2834,13 +4439,20 @@ function downloadBehanceVideos(task) {
         proc.stderr.on('data', (data) => {
             const line = data.toString();
             stderrOutput += line;
+            line.split(/[\r\n]+/).forEach((part) => {
+                if (part) applyProgressLineToTarget(task, entry, part, updateBehanceEntryProgress);
+            });
             if (line.includes('ERROR')) {
                 log('ERROR', `[Behance] ${entry.title}: ${line}`);
             }
         });
 
-        proc.on('close', (code) => {
+        proc.on('close', async (code) => {
             outputParser.flush();
+            collectDownloadedFiles(entry, outputListFile);
+            if (task._outputListFile === outputListFile) {
+                task._outputListFile = '';
+            }
             if (task._process === proc) {
                 task._process = null;
             }
@@ -2850,9 +4462,23 @@ function downloadBehanceVideos(task) {
             }
 
             if (code === 0) {
+                try {
+                    await finalizeVideo(task, entry);
+                } catch (err) {
+                    entry.status = 'failed';
+                    entry.error_message = err.message;
+                    currentIndex++;
+                    downloadNextEntry();
+                    return;
+                }
+                if (task._cancelRequested || task.status === 'cancelled') return;
                 log('INFO', `[Behance] 完成下载: ${entry.title}`);
                 entry.status = 'completed';
                 entry.progress = 100;
+                const entryRealBytes = computeOutputFilesTotalBytes(entry.output_files);
+                if (entryRealBytes > 0) {
+                    entry.totalSize = formatBytes(entryRealBytes);
+                }
                 // 计算耗时
                 const durationMs = Date.now() - (entry.startTime || Date.now());
                 const minutes = Math.floor(durationMs / 60000);

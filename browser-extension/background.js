@@ -9,7 +9,8 @@ const SUPPORTED_DOMAINS = [
     'x.com',
     'instagram.com',
     'behance.net',
-    'adobe.com'
+    'adobe.com',
+    'xiaohongshu.com'
 ];
 
 const DEFAULT_STATE = {
@@ -22,6 +23,7 @@ const DEFAULT_STATE = {
         'http://127.0.0.1:38495/api/cookie-sync'
     ],
     token: '',
+    clientId: '',
     paired: false,
     browserName: '',
     lastSyncAt: '',
@@ -36,15 +38,30 @@ const DEFAULT_STATE = {
 const FALLBACK_DOWNLOAD_FILENAME = 'YT下载器 Cookie Sync/browser_extension_cookies.txt';
 
 function getBrowserName() {
-    return navigator.userAgent.includes('Edg/') ? 'Edge' : 'Chrome';
+    const ua = navigator.userAgent || '';
+    if (ua.includes('Edg/')) return 'Edge';
+    if (ua.includes('OPR/') || ua.includes('Opera/')) return 'Opera';
+    if (ua.includes('Vivaldi/')) return 'Vivaldi';
+    if (navigator.brave && typeof navigator.brave.isBrave === 'function') return 'Brave';
+    return 'Chrome';
+}
+
+function generateClientId() {
+    return `ext_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
 async function getState() {
     const stored = await chrome.storage.local.get(DEFAULT_STATE);
+    const clientId = stored.clientId || generateClientId();
+    const browserName = getBrowserName();
+    if (!stored.clientId || stored.browserName !== browserName) {
+        await chrome.storage.local.set({ clientId, browserName });
+    }
     return {
         ...DEFAULT_STATE,
         ...stored,
-        browserName: stored.browserName || getBrowserName()
+        clientId,
+        browserName
     };
 }
 
@@ -197,9 +214,11 @@ async function pairWithDownloader(token) {
         throw new Error('请输入配对码');
     }
 
-    const browserName = getBrowserName();
+    const state = await getState();
+    const browserName = state.browserName || getBrowserName();
     const result = await postJson('/pair', {
         token: formattedToken,
+        clientId: state.clientId,
         browserName,
         extensionVersion: chrome.runtime.getManifest().version
     });
@@ -224,12 +243,13 @@ async function syncCookies(reason = 'manual') {
     }
 
     const cookies = await collectCookies();
-    const browserName = getBrowserName();
+    const browserName = state.browserName || getBrowserName();
     let result;
 
     try {
         result = await postJson('/sync', {
             token: formattedToken,
+            clientId: state.clientId,
             browserName,
             reason,
             cookies,

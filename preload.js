@@ -10,6 +10,10 @@ contextBridge.exposeInMainWorld('api', {
     // 配置
     getConfig: () => ipcRenderer.invoke('get-config'),
     setOutputDir: (dir) => ipcRenderer.invoke('set-output-dir', dir),
+    setUseDefaultDownloadDir: (enabled) => ipcRenderer.invoke('set-use-default-download-dir', enabled),
+    setClipboardMonitor: (enabled) => ipcRenderer.invoke('set-clipboard-monitor', enabled),
+    setTranscodeMode: (mode) => ipcRenderer.invoke('set-transcode-mode', mode),
+    setMultiThreadDownload: (enabled, threads) => ipcRenderer.invoke('set-multi-thread-download', enabled, threads),
     chooseDirectory: () => ipcRenderer.invoke('choose-directory'),
     openFolder: () => ipcRenderer.invoke('open-folder'),
     openOutputFileFolder: (taskId, filePath) => ipcRenderer.invoke('open-output-file-folder', taskId, filePath),
@@ -33,6 +37,7 @@ contextBridge.exposeInMainWorld('api', {
 
     // 剪贴板
     pasteFromClipboard: () => ipcRenderer.invoke('paste-from-clipboard'),
+    dismissClipboardUrl: (url) => ipcRenderer.invoke('dismiss-clipboard-url', url),
 
     // Cookie 同步
     getCookieSyncStatus: () => ipcRenderer.invoke('get-cookie-sync-status'),
@@ -58,6 +63,9 @@ contextBridge.exposeInMainWorld('api', {
     },
     onCookieSyncUpdate: (callback) => {
         ipcRenderer.on('cookie-sync-update', (event, status) => callback(status));
+    },
+    onClipboardLinkDetected: (callback) => {
+        ipcRenderer.on('clipboard-link-detected', (event, data) => callback(data));
     }
 });
 
